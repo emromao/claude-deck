@@ -1,0 +1,7 @@
+{
+  "name": "claude-deck",
+  "owner": { "name": "claude-deck" },
+  "plugins": [
+    { "name": "deck", "source": "./plugin" }
+  ]
+}

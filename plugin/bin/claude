@@ -1,0 +1,891 @@
+#!/usr/bin/env bash
+# claude-deck launch wrapper: starts Claude Code with deck's held settings.
+# deck's held rows (Output style, Language, Defer tool schemas, Thinking, Model) keep
+# their values in <claude dir>/claude-deck/claude-stored.json, record "held";
+# this copies the set ones to <cache>/claude-deck/session-settings/<pid>.json
+# (mode 600, never rewritten after the launch) and execs the real claude with
+# --settings <that file>, so a switch reaches the next session only. It never
+# blocks a launch: on a fault it starts the real claude unchanged, with a
+# one-line note on stderr. With deck's Frame hold setting On (Linux), it
+# starts a patched copy of the real claude from <cache>/claude-deck/engine
+# (<cache>: $XDG_CACHE_HOME, an empty one counts as unset, else ~/.cache):
+# the frame hold, and the streaming reply drawn by deck when that patch fits
+# too (then CLAUDE_DECK_ENGINE=2 is in its environment), and the transcript's
+# scroll state for deck, with a column at its right for deck's scrollbar, when
+# that set fits as well (line 2 of the copy's state file: "scroll", or
+# "noscroll: <why>"; then CLAUDE_DECK_SCROLL=1), and with no [-] collapse
+# button on the band above the prompt when that set fits (line 3: "collapse",
+# or "nocollapse: <why>"), and, when that set fits, a mouse drag that starts
+# in one of deck's boxes stays inside that box, a press on the column left
+# of a code box starts in it and one on its copy icon drags nothing (line 4:
+# "select", or "noselect: <why>"; then CLAUDE_DECK_SELECT=1), and, with that
+# set, a box that asks for it whose rows a selection lights only up to their
+# last drawn character (line 5: "trim", or "notrim: <why>"; then
+# CLAUDE_DECK_TRIM=1).
+# CLAUDE_DECK_FRAMEHOLD tells
+# deck what the started claude holds (see engine_for).
+# With deck's Key filter setting On (select.keyFilter) and a terminal on
+# stdin, an interactive launch starts claude through key-filter.py (beside
+# this file, python3), which turns some keys while a prompt selection shows;
+# CLAUDE_DECK_KEYFLAG names the flag file deck keeps for it. With Frame hold
+# On and a claude that takes no patch, the filter starts too, with
+# CLAUDE_DECK_HOLD=1: claude's output passes through it and waits at a reply's
+# end. CLAUDE_DECK_KEYS=off then says the Key filter setting is Off: keys pass
+# unchanged. layout.outputHold is the old name of that hold: On reads as Frame hold On.
+# Deck's Launch wrapper switch Off (plugins.launchWrapper) skips all of it:
+# the real claude starts with the plain arguments.
+# Version: 28
+# Last Changed: 2026-12-14 UTC
+set -uo pipefail # no -e: a fault falls through to a plain launch
+
+# The first line of every copy of this file, so no copy execs another.
+MARK='# claude-deck launch wrapper'
+# The patch build: in the copy's dir name, so an older wrapper's copy is not reused.
+BUILD=15
+# The streaming reply's contract with deck, in CLAUDE_DECK_ENGINE.
+ENGINE=2
+# Claude Code's subcommands (claude --help, 2.1.319, and older names): no --settings.
+# --update and --upgrade are hidden aliases that claude accepts only as the first argument.
+SUBCOMMANDS=' agents attach auth auto-mode config doctor gateway import install
+  kill logs mcp migrate-installer plugin plugins purge respawn rm setup-token
+  stop ultrareview update upgrade --update --upgrade '
+# The held record's value, as Claude settings: the six held keys, each of its
+# own type, the rest dropped. A store that is no object fails.
+# shellcheck disable=SC2016 # a jq program: $h is jq's variable, not the shell's
+FILTER='(.held.value // {}) as $h
+  | if ($h | type) != "object" then error("the held record is no object") else
+    ([ "outputStyle", "language", "model" ]
+      | map(select(($h[.] | type) == "string") | {(.): $h[.]}) | add // {})
+    + (if ($h.alwaysThinkingEnabled | type) == "boolean"
+      then {alwaysThinkingEnabled: $h.alwaysThinkingEnabled} else {} end)
+    + (if ($h.env | type) == "object" and ($h.env.ENABLE_TOOL_SEARCH | type) == "string"
+      then {env: {ENABLE_TOOL_SEARCH: $h.env.ENABLE_TOOL_SEARCH}} else {} end)
+    # * merges the two env objects; + would keep only the second.
+    * (if ($h.env | type) == "object" and ($h.env.CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF | type) == "string"
+      then {env: {CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF: $h.env.CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF}} else {} end)
+  end'
+
+function note() {
+  printf 'claude-deck: %s\n' "$*" >&2
+}
+
+# True when file $1 is a copy of this wrapper (its first bytes hold MARK).
+function is_wrapper() {
+  head -c 256 -- "$1" 2>/dev/null | LC_ALL=C grep -aqF -- "$MARK"
+}
+
+# Prints the first claude on PATH that is neither this file nor another copy of it.
+function find_real_claude() {
+  local self dir found dirs
+  self=$(realpath -- "$0" 2>/dev/null) || self=$0
+  IFS=: read -ra dirs <<<"${PATH:-}"
+  for dir in "${dirs[@]}"; do
+    found=${dir:-.}/claude
+    [[ -f $found && -x $found ]] || continue
+    [[ $(realpath -- "$found" 2>/dev/null) != "$self" ]] || continue
+    is_wrapper "$found" && continue
+    printf '%s\n' "$found"
+    return 0
+  done
+  return 1
+}
+
+# Prints the held settings as one JSON line ({} with no stored file); fails
+# when the stored file cannot be read or holds no held object.
+function read_held() {
+  local store=$1
+  [[ -e $store ]] || {
+    printf '{}\n'
+    return 0
+  }
+  command -v jq >/dev/null || return 1
+  jq -c "$FILTER" "$store" 2>/dev/null
+}
+
+# Writes to $2 a copy of the Claude Code binary $1 in sets, and prints what
+# the copy holds, a line per set: "stream", or "hold: <why the streaming set
+# does not fit>", then the lines of the scroll, collapse, select and trim sets.
+# The frame hold: the renderer holds a frame (250 ms at most) while a row of a
+# mod waits for the mod's answer; it fails the copy when it does not fit (the
+# select set may move its walk out of its chunk, into dR). The streaming set: the streaming reply draws through the mods' AssistantMessage
+# hook (isStreaming); it takes every minified name from a regex capture around
+# text the minifier keeps, and checks that each name is in scope where the new
+# bytes use it. The added bytes are taken from the comment at the head of the
+# same chunk, so no offset moves, and each patched chunk's bytecode is
+# switched off: Bun runs a chunk from its bytecode and would never read the
+# changed source.
+function patch_engine() {
+  python3 -I - "$@" <<'EOF'
+import os
+import re
+import struct
+import sys
+
+# 2.1.328 moved the onRender body into drawFrame; the hold fits either shape.
+ANCHORS = (b'drawFrame(h=!1){if(this.isUnmounted||this.isHandedOff)return;',
+           b'onRender(){if(this.isUnmounted||this.isHandedOff)return;')
+HOLD = (b'{let w=n=>n.attributes?.drawPending||n.childNodes?.some(w),t=Date.now();'
+        b'if(w(this.rootNode)?t-(this.dA||=t)<250:this.dA=0)return setTimeout(()=>this.onRender(),8)}')
+# The same hold with its walk in dR, defined in a chunk the hold's chunk imports: when the select set's
+# starts in that chunk need its room. With no dR it holds nothing.
+HOLD_CALL = (b'{let t=Date.now();if(globalThis.dR?.(this)?t-(this.dA||=t)<250:this.dA=0)'
+             b'return setTimeout(()=>this.onRender(),8)}')
+WALK = b'globalThis.dR=(t,w=n=>n.attributes?.drawPending||n.childNodes?.some(w))=>w(t.rootNode);'
+N = rb'[\w$]+'
+# The mod API's namespace object: var <ns>={};<export helper>(<ns>,{<name>:()=><binding>,...});
+EXPORTS = (rb'var (' + N + rb')=\{\};' + N + rb'\(\1,\{((?:' + N + rb':\(\)=>' + N + rb',)*' + N + rb':\(\)=>' + N
+           + rb')\}\);')
+# The preview's component: var <x>=null,<comp>=<memo>(function(<props>){let [<cache>=<c>(<n>),]{store:<s>,...}=<props>,
+# {displayed:...}=<useSyncExternalStore>(<s>.subscribe,<s>.getDerived)[;,] (2.1.332 reads one more hook after it);
+STREAM = (rb'var ' + N + rb'=null,((' + N + rb')=(' + N + rb')\()function\((' + N + rb')\)\{let (?:' + N + rb'=' + N
+          + rb'\(\d+\),)?\{store:(' + N + rb')[^}]*\}=\4,\{displayed:' + N + rb'[^}]*\}=(' + N
+          + rb')\(\5\.subscribe,\5\.getDerived\)[;,]')
+
+
+class Miss(Exception):
+    """The streaming set does not fit; the frame hold alone still may."""
+
+
+# The streaming set's row component, which the scroll set mounts: its chunk's name, namespace, export name.
+SITE_COMP = {}
+
+
+def need(ok, why):
+    if not ok:
+        sys.exit(why)
+
+
+with open(sys.argv[1], 'rb') as f:
+    data = bytearray(f.read())
+need(b'drawPending' in data, 'the renderer differs')
+# The 32-byte offsets record before the trailer: the blob's size, then the module table.
+end = data.rfind(b'\n---- Bun! ----\n') - 32
+need(end > 0, 'no Bun trailer')
+count, table, length = struct.unpack_from('<QII', data, end)
+blob = end - count
+need(blob > 0 and length and length % 52 == 0, 'the module table differs')
+# A 52-byte entry: (offset, length) of the name, the source, the source map, the bytecode.
+ENTRIES = range(blob + table, blob + table + length, 52)
+
+
+def chunk_at(at):
+    """(entry, start, end) of the chunk whose source holds offset at, else None."""
+    for entry in ENTRIES:
+        start, size = struct.unpack_from('<II', data, entry + 8)
+        if blob + start <= at < blob + start + size:
+            return entry, blob + start, blob + start + size
+    return None
+
+
+def chunk_end(entry):
+    start, size = struct.unpack_from('<II', data, entry + 8)
+    return blob + start + size
+
+
+def name_of(entry):
+    at, size = struct.unpack_from('<II', data, entry)
+    return bytes(data[blob + at:blob + at + size])
+
+
+def imports(code):
+    """{name: the chunk it comes from} over the chunk's import{...}from"..." lines."""
+    found = {}
+    for names, source in re.findall(rb'import\{([^}]*)\}from"([^"]*)"', code):
+        for one in names.split(b','):
+            found[one] = source
+    return found
+
+
+def fresh(code, avoid=()):
+    """A 2-letter name that no token of the chunk holds."""
+    taken = set(re.findall(rb'[\w$]+', code)) | set(avoid)
+    for a in range(65, 91):
+        for b in list(range(65, 91)) + list(range(97, 123)):
+            if bytes((a, b)) not in taken:
+                return bytes((a, b))
+    raise Miss('no free name')
+
+
+def one(pattern, code, what):
+    found = list(re.finditer(pattern, code))
+    if len(found) != 1:
+        raise Miss(f'{len(found)} matches for the {what}')
+    return found[0]
+
+
+def namespace_hook():
+    hit = chunk_at(data.find(b'useRenderHook:()=>')) if data.count(b'useRenderHook:()=>') == 1 else None
+    if hit is None:
+        raise Miss('the render hook differs')
+    entry, start, stop = hit
+    code = bytes(data[start:stop])
+    found = [x for x in re.finditer(EXPORTS, code) if b'useRenderHook:()=>' in x.group(2)]
+    if len(found) != 1:
+        raise Miss('the export list differs')
+    m = found[0]
+    ns = m.group(1)
+    exports = dict(re.findall(rb'(' + N + rb'):\(\)=>(' + N + rb')', m.group(2)))
+    hook, render_input = exports.get(b'useRenderHook'), exports.get(b'useRenderInput')
+    if hook is None or render_input is None:
+        raise Miss('no useRenderHook or useRenderInput')
+    # useRenderInput(component, factory, deps) starts with a memo of factory over deps: that memo, an import.
+    memo = one(rb'function ' + re.escape(render_input) + rb'\((' + N + rb'),(' + N + rb'),(' + N + rb')\)\{let '
+               + N + rb'=(' + N + rb')\(\2,\3\),', code, 'useRenderInput body').group(4)
+    return entry, start, code, ns, hook, render_input, memo, m
+
+
+def named_hook():
+    hook = one(rb'var (' + N + rb')=\((' + N + rb'),(' + N + rb'),(' + N + rb')\)=>' + N + rb'\(\2,\3,\4\)\.node;',
+               data, 'render hook')
+    hit = chunk_at(hook.start())
+    if hit is None:
+        raise Miss('the render hook differs')
+    entry, start, stop = hit
+    code = bytes(data[start:stop])
+    inp = one(rb'function (' + N + rb')\((' + N + rb'),(' + N + rb')\)\{let ' + N + rb'=new ' + N
+              + rb'\(\{surface:"terminal",component:\2,requestId:\3\.requestId\}\)', code, 'render input')
+    args = re.escape(inp.group(2) + b',' + inp.group(3))
+    memo = one(rb'(' + N + rb')\(\(\)=>' + N + rb'\(' + args + rb'\),\[', code[inp.end():].split(b'}', 1)[0],
+               'render input memo').group(1)
+    m = one(rb'export\{[\w$,]+\};\s*\Z', code, 'final export list')
+    if not {hook.group(1), inp.group(1)} <= set(re.findall(N, m.group())):
+        raise Miss('the render exports differ')
+    return entry, start, code, None, hook.group(1), inp.group(1), memo, m
+
+
+def row_ref(code):
+    ns, comp = SITE_COMP['ns'], SITE_COMP['comp']
+    if ns is None:
+        return b'self.dRw'
+    if imports(code).get(ns) != SITE_COMP['chunk']:
+        raise Miss('a name is out of scope')
+    return ns + b'.' + comp
+
+
+def stream_edits():
+    """The streaming reply through the ui.render site as an AssistantMessage row (text, isStreaming), the
+    engine's preview as its fallback: (entry, offset, old length, new bytes) for each of the 2 chunks."""
+    try:
+        entry, start, code, ns, hook, render_input, memo, m = namespace_hook()
+    except Miss as first:
+        try:
+            entry, start, code, ns, hook, render_input, memo, m = named_hook()
+        except Miss:
+            raise first from None  # the older layout's reason names what an engine change removed
+    if memo not in imports(code):
+        raise Miss('the memo is out of scope')
+    if {hook, render_input, memo} & {b't', b'd', b'i', b'r'}:
+        raise Miss('a name clash')
+    comp = fresh(code)
+    # The component for the scroll set too: with a requestId r it draws a row that is no stream.
+    SITE_COMP.update(chunk=name_of(entry), ns=ns, comp=comp)
+    props = b'()=>({requestId:r||"stream-"+i,props:{text:t,isStreaming:!r}})'
+    args = props + b',[t]' if ns is not None else memo + b'(' + props + b',[t,r,i])'
+    component = (b'var ' + comp + b'=({t,d,r})=>{let i=' + memo + b'(Date.now,[]);return ' + hook + b'(' + render_input
+                 + b'("AssistantMessage",' + args + b'),d)};')
+    if ns is None:
+        replacement = component + b'self.dRw=' + comp + b';' + m.group()
+    else:
+        replacement = m.group()[:-3] + b',' + comp + b':()=>' + comp + b'});' + component
+    edits = [(entry, start + m.start(), len(m.group()), replacement)]
+    chunks = {}
+    for x in re.finditer(rb'\{displayed:', data):
+        hit = chunk_at(x.start())
+        if hit:
+            chunks[hit[0]] = hit[1:]
+    found = []
+    for entry2, (start2, stop2) in chunks.items():
+        code2 = bytes(data[start2:stop2])
+        found += [(entry2, start2, code2, x) for x in re.finditer(STREAM, code2)]
+    if len(found) != 1:
+        raise Miss(f'{len(found)} matches for the preview component')
+    entry2, start2, code2, s = found[0]
+    head, name, wrap, sync = s.group(1), s.group(2), s.group(3), s.group(6)
+    jsx = one(rb'(?<![\w$.])(' + N + rb')\(' + N + rb',\{speaker:', code2[s.end():s.end() + 4000], 'element call').group(1)
+    # Used inside the new arrow: each an import of this chunk, the namespace from the hook's chunk.
+    known = imports(code2)
+    if sync not in known or jsx not in known:
+        raise Miss('a name is out of scope')
+    if {sync, jsx, ns} & {b'h', b't'}:
+        raise Miss('a name clash')
+    row = row_ref(code2)
+    inner = fresh(code2, {row, comp} if entry2 == entry else {row})
+    edits.append((entry2, start2 + s.start(1), len(head),
+                  name + b'=(h)=>{let t=' + sync + b'(h.store.subscribe,h.store.getDerived).displayed;return t?' + jsx
+                  + b'(' + row + b',{t,d:()=>' + jsx + b'(' + inner + b',h)}):null},' + inner + b'=' + wrap
+                  + b'('))
+    return edits
+
+
+# The fullscreen transcript's ScrollBox: its ref is the scroll viewport's attach, its children [<rows>,<tail>].
+LAYOUT = (rb'const (' + N + rb')=(' + N + rb')\?\.attach;[^;]*;let (' + N + rb');if[^;]*;else \3=' + N
+          + rb'\[\d+\];let ' + N + rb';if\([^)]*\)' + N + rb'=' + N + rb'\(' + N + rb',\{value:' + N
+          + rb',children:\[' + N + rb',\3(\])\}\)[^;]*;else ' + N + rb'=' + N + rb'\[\d+\];let ' + N
+          + rb';if\([^)]*\)' + N + rb'=(' + N + rb')\((' + N + rb'),\{ref:\1,[^}]*stickyScroll:!0,followGrowth:')
+# The engine's own read of that viewport: useSyncExternalStore(<viewport>.subscribe, () => { let <h> = <viewport>.handle ...
+SYNC = rb'(?<![\w$.])(' + N + rb')\((' + N + rb')\.subscribe,\(\)=>\{let (' + N + rb')=\2\.handle;if\(!\3\)return NaN;'
+# The ScrollBox's imperative handle: its chunk hosts the wrapper, dW.
+BOX = rb'getViewportHeight\(\)\{return [\w$]+\.current\?\.scrollViewportHeight\?\?0\}'
+# In that chunk: the ScrollBox function, and the jsx call and Box of its content box.
+SCROLLBOX = rb'function (' + N + rb')\(' + N + rb'\)\{[^{}]*\{children:' + N + rb',ref:' + N + rb',stickyScroll:'
+CONTENT = rb'(?<![\w$.])(' + N + rb')\((' + N + rb'),\{flexDirection:"column",flexGrow:1,flexShrink:0,width:"100%",children:'
+# The plugin call ui.scroll's run, main thread.
+RUN = rb'async function ' + N + rb'\((' + N + rb'),' + N + rb'\)\{(?=let\{to:' + N + rb'\}=\1,' + N + rb'=\1\.block\?\?"nearest")'
+# The site, dS({ viewport, useSyncExternalStore, row component, jsx }): the row deck-scroll, drawn by deck (its
+# scrollbar, or nothing), whose text is "scrollTop,scrollHeight,viewportHeight", asked again on each change.
+SITE = (b'globalThis.dS=({v,S,C,J})=>J(C,{t:S(globalThis.dT(v),()=>(h=>[h?.getScrollTop(),h?.getScrollHeight(),'
+        b'h?.getViewportHeight()]+"")(v.handle)),r:"deck-scroll",d:()=>{}});')
+# dT(viewport): the site's subscribe, one per viewport. A scroll call tells it; a 99 ms tick reads what moves with
+# no call (growth, a resize), and the store draws nothing for an unchanged read. dV: the viewport ui.scroll moves.
+TICK = (b'{let g=globalThis;g.dT=v=>v.dT||=c=>{g.dV=v;let u=v.subscribe(c),t=setInterval(c,99);'
+        b'return()=>{u(),clearInterval(t)}}}')
+
+
+def scroll_edits(taken):
+    """The transcript's scroll state for deck, a column at its right for deck's scrollbar, and a way to move
+    it. Each chunk pays its growth from its own head comment (169 bytes), which the sets above spend too, so
+    the set spreads over chunks that meet through the main thread's globalThis (one per process): the layout
+    draws dW in place of the transcript's ScrollBox, handing it the hooks the site calls; the ScrollBox's
+    chunk defines dW, a row of the ScrollBox and the site dS, so what deck draws there takes its columns
+    from the transcript's; the first 2 chunks that chunk imports and no set patches define dT and dS; the
+    ui.scroll call moves the box on $.ui.scroll({ to: { key: "deck", row } }) or ({ to: { key: "deck", by } }),
+    which the stock argument check passes as a { key } target. It mounts the streaming set's row component:
+    no streaming set, no scroll set."""
+    marks = [x.start() for x in re.finditer(rb'stickyScroll:!0,followGrowth:', data)]
+    if len(marks) != 1 or chunk_at(marks[0]) is None:
+        raise Miss(f'{len(marks)} transcript scroll boxes')
+    entry, start, stop = chunk_at(marks[0])
+    code = bytes(data[start:stop])
+    m = one(LAYOUT, code, 'transcript scroll box')
+    sync_pattern = SYNC if re.search(SYNC, code) else (rb'(?<![\w$.])(' + N + rb')\((' + N + rb')\.subscribe,\(\)=>'
+                                                     + N + rb'\.readCoarsely\(\2,' + N + rb',' + N + rb'\)\)')
+    sync, jsx = one(sync_pattern, code, 'viewport read').group(1), m.group(5)
+    known = imports(code)
+    boxes = list(re.finditer(BOX, data))
+    if len(boxes) != 1 or chunk_at(boxes[0].start()) is None:
+        raise Miss('the scroll box differs')
+    box, box_start, box_stop = chunk_at(boxes[0].start())
+    if sync not in known or jsx not in known or known.get(m.group(6)) != name_of(box):
+        raise Miss('a name is out of scope')
+    # <ScrollBox>(<jsx>,{ref: -> globalThis.dW,{v:<viewport>,S:<sync>,C:<row component>,ref:
+    edits = []
+    row = row_ref(code)
+    edits.append((entry, start + m.start(6), len(m.group(6)) + 2, b'globalThis.dW,{v:' + m.group(2) + b',S:' + sync + b',C:'
+              + row + b','))
+    code = bytes(data[box_start:box_stop])
+    scroll_box = one(SCROLLBOX, code, 'scroll box function').group(1)
+    content = one(CONTENT, code, 'scroll box content')
+    put, column = content.group(1), content.group(2)
+    if {scroll_box, put, column} & {b'v', b'S', b'C', b'p'}:
+        raise Miss('a name clash')
+    # dW(props): a row of the ScrollBox (the props less the site's) and the site; the row fills the layout's
+    # place as the ScrollBox did, and the ScrollBox shrinks by what deck draws.
+    edits.append((box, room(box)[1], 0, b'globalThis.dW=({v,S,C,...p})=>' + put + b'(' + column + b',{flexGrow:1,children:['
+                  + put + b'(' + scroll_box + b',p),' + put + b'(globalThis.dS,{v,S,C,J:' + put + b'})]});'))
+    # Chunks the ScrollBox's imports from that no set patches: loaded before the layout draws.
+    names = {name_of(one): one for one in ENTRIES}
+    free = [names[source] for source in dict.fromkeys(imports(code).values()) if source in names]
+    # room() ends at the chunk's first import: a chunk with none would put the tick in the next chunk.
+    free = [one for one in free if one not in taken | {entry, box} and room(one)[0] < room(one)[1] < chunk_end(one)]
+    if len(free) < 2:
+        raise Miss('no free chunk for the tick or the site')
+    edits.append((free[0], room(free[0])[1], 0, TICK))
+    edits.append((free[1], room(free[1])[1], 0, SITE))
+    runs = list(re.finditer(RUN, data))
+    if len(runs) != 1 or chunk_at(runs[0].start()) is None:
+        raise Miss(f'{len(runs)} matches for the ui.scroll run')
+    arg = runs[0].group(1)
+    if arg in {b'v', b't'}:
+        raise Miss('a name clash')
+    edits.append((chunk_at(runs[0].start())[0], runs[0].end(), 0,
+                  b'{let v=globalThis.dV?.handle,t=' + arg + b'.to;if(t?.key==="deck")return v?(t.by!=null?v.scrollBy(+t.by||0)'
+                  b':v.scrollTo(+t.row||0),{}):{deny:"no transcript scroll box"}}'))
+    return edits
+
+
+# The band's collapse button mount: !<hidden>&&<shown>&&e(<button>,{onCollapse:()=><set>(!0)}).
+COLLAPSE = rb'![\w$]{1,4}&&[\w$]{1,4}&&e\([\w$]{1,4},\{onCollapse:\(\)=>[\w$]{1,4}\(!0\)\}\)'
+
+
+def collapse_edits():
+    """The band's [-] collapse button: its mount becomes !1 and spaces, the same length, so it never draws."""
+    marks = list(re.finditer(COLLAPSE, data))
+    if len(marks) != 1 or chunk_at(marks[0].start()) is None:
+        raise Miss(f'{len(marks)} matches for the collapse button')
+    m = marks[0]
+    return [(chunk_at(m.start())[0], m.start(), len(m.group(0)), b'!1' + b' ' * (len(m.group(0)) - 2))]
+
+
+# The mod API's prop allow-list, by its check (if(!<list>[<el>.type].has(<prop>))return`${<el>.type} prop "${<prop>}"
+# is not allowed`), and the set its boolean value rule reads. A hover prop list has the same shape and another check.
+ALLOWED = rb'if\(!(' + N + rb')\[' + N + rb'\.type\]\.has\(' + N + rb'\)\)return`\$\{' + N + rb'\.type\} prop "\$\{' + N + rb'\}" is not allowed`'
+BOOLS = rb'if\((' + N + rb')\.has\(' + N + rb'\)\)return typeof ' + N + rb'==="boolean"\?void 0:"must be a boolean"'
+# The Ink class's mouse drag over a selection and its selection start: <method>(col,row){...}.
+DRAG = rb'\}handleSelectionDrag\(' + N + rb',' + N + rb'\)\{'
+START = rb'\}handleSelectionStart\(' + N + rb',' + N + rb'\)\{'
+# The Box props the set lets a mod pass: the engine's own noSelect and selectionScope, the clamp's selectClamp,
+# the start's selectGrab and selectBlock, and the trim set's selectTrim (with no trim set it does nothing).
+PROPS = b'"noSelect","selectionScope","selectClamp","selectGrab","selectBlock","selectTrim",'
+# dC(<the Ink selection>, col, row): a drag whose scope box has selectClamp keeps its row in that box; a row above
+# it is its first cell, a row below its last (the engine's scope clamps the column to the box). Its rows are whole
+# cells, floored as the engine's own scope floors its columns.
+CLAMP = (b'globalThis.dC=(s,c,r,l=s?.scope?.node,F=Math.floor,t)=>(l=l?.style.selectClamp&&l.cachedLayout)?'
+         b'r<(t=F(l.y))?[0,t]:r>(l=F(l.y+l.height)-1)?[1e4,l]:[c,r]:[c,r];')
+# dI(<the Ink class's prototype>): its drag through dC; with no dC the drag as is.
+DRAG_WRAP = (b'globalThis.dI=(P,k="handleSelectionDrag",D=P[k],g)=>{if(typeof D=="function")P[k]=function(c,r){'
+             b'D.apply(this,(g=globalThis.dC)?g(this.selection,c,r):[c,r])}};')
+# dJ(<the prototype>): its start through dG; with no dG, or a fault in its lookups, the stock start. Then
+# the trim set's dK, when it is in.
+START_WRAP = (b'globalThis.dJ=(P,k="handleSelectionStart",S=P[k])=>{if(typeof S=="function")P[k]=function(c,r){'
+              b'try{dG(this,S,c,r)}catch{S.call(this,c,r)}};globalThis.dK?.(P)};')
+# dP(<the Ink class>): once, its prototype to dI and dJ, at a start of the class; returns the class.
+PRE = b'globalThis.dP=(C,P=C.prototype)=>(C.dP||(C.dP=1,globalThis.dI?.(P),globalThis.dJ?.(P)),C);'
+# dG(<the Ink>, <the stock start>, col, row): one stock start. A press in no selectGrab box whose next or
+# second-next column is in one starts at the nearest such column, where the box's scope puts it on its
+# first text column of that row; a press in a selectBlock box starts no drag (its anchor stays, so a
+# click there still lands); else it starts where pressed.
+GRAB = (b'globalThis.dG=(t,S,c,r,h=(x,k="selectGrab")=>dH(t.rootNode,k,x,r),b=h(c,"selectBlock"))=>'
+        b'(S.call(t,!b&&!h(c)?h(c+1)?c+1:h(c+2)?c+2:c:c,r),t.selection.isDragging=!b);')
+# dH(<node>, prop, col, row): whether the node or one beneath it has the prop and holds that cell, floored as the
+# engine's own scope floors its columns.
+HIT = (b'globalThis.dH=(n,k,x,r,l=n.cachedLayout,F=Math.floor)=>l&&n.style?.[k]&&F(l.x)<=x&&x<F(l.x+l.width)&&'
+       b'F(l.y)<=r&&r<F(l.y+l.height)||n.childNodes?.some(m=>dH(m,k,x,r));')
+# The select set's free chunks it leaves, for the trim set.
+SPARE = []
+# The trim set. dK(<the prototype>): each frame through dM first; a fault in dM leaves the frame as is.
+RENDER_WRAP = (b'globalThis.dK=(P,k="onRender",O=P[k])=>{if(typeof O=="function")P[k]=function(){try{dM(this)}catch{}'
+               b'return O.apply(this,arguments)}};')
+# dM(<the Ink>): once, its renderer (the class field the frame comes from) marks the frame's trimmed cells, dE,
+# before the selection lights it; a fault in dE leaves the frame as the renderer drew it.
+TRIM_WRAP = (b'globalThis.dM=(t,R=t.renderer)=>{if(typeof R=="function"&&!R.dE)(t.renderer=o=>{o=R(o);'
+             b'try{dE(t.rootNode,o.screen)}catch{}return o}).dE=1};')
+# dE(<node>, <screen>): the nodes this frame painted, each selectTrim box's rect to dF, nothing beneath one. The
+# render pass gives a node it paints a new cachedLayout object; one it blits (its cells and their noSelect
+# copied from the last frame, marks included) or skips (scrolled out but mounted: its rect is stale) keeps the
+# old one, and none of its nodes beneath is painted. So a node whose layout is the one the last walk saw (dQ),
+# and all beneath it, is left alone; a node with no layout is walked through.
+TRIM_WALK = (b'globalThis.dE=(n,s,l=n.cachedLayout)=>{if(!l||l!==n.dQ){n.dQ=l;n.style?.selectTrim&&l?dF(l,s):'
+             b'n.childNodes?.forEach(m=>dE(m,s))}};')
+# dF(<rect>, <screen>): each of its rows on the screen to dN, floored as the engine's own scope floors.
+TRIM_ROWS = (b'globalThis.dF=(l,s,F=Math.floor,y=Math.max(0,F(l.y)))=>{for(;y<Math.min(s.height,F(l.y+l.height));y++)'
+             b'dN(l,s,y)};')
+# dN(<rect>, <screen>, row): the row's cells from the rect's right edge leftward while blank (char 0, a space, the
+# empty cell's too) are noSelect: no selection lights or copies them, as with the engine's own noSelect.
+TRIM_CELLS = (b'globalThis.dN=(l,s,y,F=Math.floor,w=s.width,x=Math.min(w,F(l.x+l.width)))=>{'
+              b'for(;x-->Math.max(0,F(l.x))&&!s.cells[2*(y*w+x)];)s.noSelect[y*w+x]=1};')
+
+
+def class_of(at):
+    """(chunk entry, offset) of the last class head before offset at in its chunk, else None."""
+    hit = chunk_at(at)
+    heads = list(re.finditer(rb'class ' + N + rb'(?: extends [\w$.]+)?\{', data[hit[1]:at])) if hit else []
+    return (hit[0], heads[-1].start()) if heads else None
+
+
+def select_edits(taken, hold):
+    """A mod Box that takes noSelect, selectionScope, selectClamp, selectGrab and selectBlock, a drag started in
+    a selectClamp box that stays in its rect, a press on one of the two columns left of a selectGrab box that
+    starts in it, and a press in a selectBlock box that drags nothing. The Ink class's chunk has no room left (the frame
+    hold), so the chunk that imports and starts that class hands the class's prototype to dI and dJ before the
+    first start (the constructor binds the methods), each guarded; the first 5 chunks that chunk imports and
+    no set patches define dC, dI, dJ, dG and dH, one each (a chunk's room holds one). With no such chunk
+    (2.1.328), each start in the Ink class's own chunk goes through dP, and the frame hold's walk moves into dR
+    to pay for it; the chunks that chunk imports define dP and dR too. Returns the frame hold edit hold, or
+    that compact one, and the set's edits."""
+    checks = list(re.finditer(ALLOWED, data))
+    if len(checks) != 1 or chunk_at(checks[0].start()) is None:
+        raise Miss(f'{len(checks)} matches for the prop check')
+    entry, start, stop = chunk_at(checks[0].start())
+    code = bytes(data[start:stop])
+    box = one(rb'var ' + re.escape(checks[0].group(1)) + rb'=\{Box:new Set\(\[', code, 'Box prop list')
+    bools = one(BOOLS, code, 'boolean value rule').group(1)
+    bset = one(rb'(?<![\w$.])' + re.escape(bools) + rb'=new Set\(\[', code, 'boolean prop set')
+    edits = [(entry, start + box.end(), 0, PROPS), (entry, start + bset.end(), 0, PROPS)]
+    drags = list(re.finditer(DRAG, data))
+    starts = list(re.finditer(START, data))
+    # 2.1.328: an overlays class holds them too, and the Ink class (the frame hold's) forwards to it.
+    ink_class = class_of(hold[1]) if len(drags) > 1 or len(starts) > 1 else None
+    if ink_class:
+        drags, starts = ([x for x in found if class_of(x.start()) == ink_class] for found in (drags, starts))
+    if len(drags) != 1 or chunk_at(drags[0].start()) is None:
+        raise Miss(f'{len(drags)} matches for the selection drag')
+    ink, ink_start, ink_stop = chunk_at(drags[0].start())
+    if len(starts) != 1 or chunk_at(starts[0].start()) is None:
+        raise Miss(f'{len(starts)} matches for the selection start')
+    classes = list(re.finditer(rb'class (' + N + rb')(?: extends [\w$.]+)?\{', data[ink_start:drags[0].start()]))
+    if not classes:
+        raise Miss('no class holds the selection drag')
+    cls = classes[-1].group(1)
+    if not ink_start + classes[-1].end() < starts[0].start() < drags[0].start():
+        raise Miss('the selection start is not in that class')
+    hosts = [chunk_at(x.start()) for x in re.finditer(rb'(?<![\w$.])new ' + re.escape(cls) + rb'\(', data)]
+    hosts = [hit for hit in hosts if hit and hit[0] not in taken | {entry, ink}
+             and imports(bytes(data[hit[1]:hit[2]])).get(cls) == name_of(ink)]
+    news = (CLAMP, DRAG_WRAP, START_WRAP, GRAB, HIT)
+    if hosts:
+        host, host_start, host_stop = hosts[0]
+        # Guarded: a class that is not the Ink one, or not loaded yet, leaves the drag and the start as they were.
+        hooks = [(host, room(host)[1], 0, b'try{globalThis.dI(' + cls + b'.prototype)}catch{}try{globalThis.dJ(' + cls
+                  + b'.prototype)}catch{}')]
+    else:
+        # A pure expression in place of each start: with no dP the class itself.
+        host, host_start, host_stop = ink, ink_start, ink_stop
+        hooks = [(ink, ink_start + x.start(), len(x.group(0)), b'new(globalThis.dP?.(' + cls + b')||' + cls + b')(')
+                 for x in re.finditer(rb'(?<![\w$.])new ' + re.escape(cls) + rb'\(', data[ink_start:ink_stop])]
+        if not hooks:
+            raise Miss('no free chunk starts the Ink class')
+        if hold[0] == ink:
+            hold = (ink, hold[1], hold[2], ANCHOR + HOLD_CALL)
+        news += (PRE, WALK)
+    names = {name_of(one): one for one in ENTRIES}
+    free = [names[source] for source in dict.fromkeys(imports(bytes(data[host_start:host_stop])).values()) if source in names]
+    # room() ends at the chunk's first import: a chunk with none would put the clamp in the next chunk.
+    free = [one for one in free if one not in taken | {entry, ink, host} and room(one)[0] < room(one)[1] < chunk_end(one)]
+    # The start wrap, the grab and the lookup call the bare dG and dH: a chunk's own name would shadow the global one.
+    shadow = re.compile(rb'(?<![\w$.])d[GH](?![\w$])')
+    picks = []
+    for new in news:
+        fit = [one for one in free if one not in picks and not (new in (START_WRAP, GRAB, HIT)
+                                                                and shadow.search(bytes(data[room(one)[1]:chunk_end(one)])))]
+        if not fit:
+            raise Miss('too few free chunks for the clamp, the wraps and the grab')
+        picks.append(fit[0])
+    edits += hooks
+    for chunk, new in zip(picks, news):
+        edits.append((chunk, room(chunk)[1], 0, new))
+    SPARE[:] = [one for one in free if one not in picks]
+    return hold, edits
+
+
+def trim_edits():
+    """A selectTrim box whose rows a selection lights and copies only up to their last drawn character, as an
+    editor does: the Ink class's renderer, wrapped at its first frame, marks each such row's blank cells at the
+    box's right edge noSelect on every frame that paints the box, before the selection paints it (a blit keeps
+    the marks). dJ hands the prototype to dK;
+    the next 5 chunks the select set's host (or the Ink class's chunk) imports, each with none of the 5 names as its own (a chunk's own
+    name would shadow the global one), define dK, dM, dE, dF and dN."""
+    names = re.compile(rb'(?<![\w$.])d[KMEFN](?![\w$])')
+    free = [one for one in SPARE if not names.search(bytes(data[room(one)[1]:chunk_end(one)]))]
+    if len(free) < 5:
+        raise Miss('too few free chunks for the trim')
+    return [(chunk, room(chunk)[1], 0, new) for chunk, new in zip(free, (RENDER_WRAP, TRIM_WRAP, TRIM_WALK, TRIM_ROWS, TRIM_CELLS))]
+
+
+def room(entry):
+    """The chunk's head comment, from its second line to its first import: (first, code)."""
+    start = blob + struct.unpack_from('<I', data, entry + 8)[0]
+    first = data.find(b'\n', start) + 1
+    return first, data.find(b'\nimport', first) + 1
+
+
+def fits(edits):
+    grow = {}
+    for entry, at, size, new in edits:
+        first, code = room(entry)
+        # The head is rewritten as one comment line: a line in it that is neither blank nor a comment would be lost.
+        if not (0 < first < code <= at and all(not line.strip() or line.lstrip().startswith(b'//')
+                                                for line in data[first:code - 1].split(b'\n'))):
+            return False
+        grow[entry] = grow.get(entry, 0) + len(new) - size
+    return all(room(entry)[1] - room(entry)[0] - 3 >= size for entry, size in grow.items())
+
+
+ANCHOR = next((one for one in ANCHORS if data.count(one) == 1), None)
+need(ANCHOR is not None, 'the engine differs')
+hit = chunk_at(data.find(ANCHOR))
+need(hit, 'no chunk holds the patch')
+entry, start, stop = hit
+need(b'this.rootNode' in data[start:stop] and b'this.dA' not in data[start:stop], 'the renderer differs')
+edits = [(entry, data.find(ANCHOR), len(ANCHOR), ANCHOR + HOLD)]
+need(fits(edits), 'no room in the chunk')
+try:
+    more = stream_edits()
+    if not fits(edits + more):
+        raise Miss('no room in the chunk')
+    edits += more
+    state = 'stream'
+# A lookup that a changed build breaks drops the streaming set only, as a Miss does.
+except (Miss, LookupError, ValueError) as why:
+    state = f'hold: {why}'
+# The scroll set on its own: a miss leaves the copy as the sets above made it.
+try:
+    if state != 'stream':
+        raise Miss('no streaming set')
+    more = scroll_edits({one[0] for one in edits})
+    if not fits(edits + more):
+        raise Miss('no room in the chunk')
+    edits += more
+    scroll = 'scroll'
+except (Miss, LookupError, ValueError) as why:
+    scroll = f'noscroll: {why}'
+# The collapse set on its own, as the scroll set.
+try:
+    more = collapse_edits()
+    if not fits(edits + more):
+        raise Miss('no room in the chunk')
+    edits += more
+    collapse = 'collapse'
+except (Miss, LookupError, ValueError) as why:
+    collapse = f'nocollapse: {why}'
+# The select set on its own, as the scroll set; a 3rd argument leaves it out (a copy with it did not start).
+try:
+    if len(sys.argv) > 3 and sys.argv[3]:
+        raise Miss(sys.argv[3])
+    hold, more = select_edits({one[0] for one in edits}, edits[0])
+    if not fits([hold] + edits[1:] + more):
+        raise Miss('no room in the chunk')
+    edits = [hold] + edits[1:] + more
+    select = 'select'
+except (Miss, LookupError, ValueError) as why:
+    select = f'noselect: {why}'
+# The trim set on the select set, as the scroll set on the streaming one; a 4th argument leaves it out.
+try:
+    if select != 'select':
+        raise Miss('no select set')
+    if len(sys.argv) > 4:
+        raise Miss(sys.argv[4])
+    more = trim_edits()
+    if not fits(edits + more):
+        raise Miss('no room in the chunk')
+    edits += more
+    trim = 'trim'
+except (Miss, LookupError, ValueError) as why:
+    trim = f'notrim: {why}'
+# Per chunk, back to front, so no edit moves another's offset; the head comment pays for the growth.
+for entry in {one[0] for one in edits}:
+    first, code = room(entry)
+    grow = 0
+    for _, at, size, new in sorted((one for one in edits if one[0] == entry), key=lambda one: -one[1]):
+        data[at:at + size] = new
+        grow += len(new) - size
+    data[first:code] = b'//' + b' ' * (code - first - 3 - grow) + b'\n'
+    struct.pack_into('<II', data, entry + 24, 0, 0)
+with open(sys.argv[2], 'wb') as f:
+    f.write(data)
+os.chmod(sys.argv[2], 0o755)
+print(state)
+print(scroll)
+print(collapse)
+print(select)
+print(trim)
+EOF
+}
+
+# Writes the patched copy $2/claude of the real claude $1 and its state lines
+# to $2/state; on a fault, prints the reason and fails. A copy with the trim
+# set that does not start is built again without it, then one with the select
+# set without that set.
+function build_copy() {
+  local real=$1 temp=$2 want lines
+  rm -rf -- "${temp:?}" # a dir of a killed build that had this pid
+  mkdir -- "$temp" 2>/dev/null || {
+    printf 'cannot write %s\n' "$temp"
+    return 1
+  }
+  { patch_engine "$real" "$temp/claude" >"$temp/state"; } 2>&1 || return 1
+  want=$("$real" --version 2>/dev/null)
+  [[ -n $want && $("$temp/claude" --version 2>/dev/null) == "$want" ]] && return 0
+  mapfile -t lines <"$temp/state"
+  if [[ ${lines[4]:-} == trim ]]; then
+    { patch_engine "$real" "$temp/claude" '' 'the patched copy did not start with it' >"$temp/state"; } 2>&1 || return 1
+    [[ -n $want && $("$temp/claude" --version 2>/dev/null) == "$want" ]] && return 0
+    mapfile -t lines <"$temp/state"
+  fi
+  if [[ ${lines[3]:-} == select ]]; then
+    { patch_engine "$real" "$temp/claude" 'the patched copy did not start with it' >"$temp/state"; } 2>&1 || return 1
+    [[ -n $want && $("$temp/claude" --version 2>/dev/null) == "$want" ]] && return 0
+  fi
+  printf 'the patched copy does not start\n'
+  return 1
+}
+
+# Builds the patched copy $2/$3/claude of the real claude $1 under the lock
+# $2/.lock-$3, or writes the reason it fails to $2/$3.failed. A launch that
+# cannot take the lock builds nothing and sets ENGINE_STATE: it starts the
+# stock claude this time.
+function build_engine() {
+  local real=$1 dir=$2 key=$3 lock why state
+  lock=$dir/.lock-$key
+  mkdir -p -- "$dir" 2>/dev/null || return 0
+  # The copies of other versions go (each is as large as Claude Code itself),
+  # and what a killed build left. A build takes seconds, so a younger entry is
+  # another launch's build.
+  find "$dir" -mindepth 1 -maxdepth 1 ! -name "$key" -mmin +10 -exec rm -rf -- {} + 2>/dev/null
+  if ! mkdir -- "$lock" 2>/dev/null; then
+    ENGINE_STATE='stock: another launch builds the engine'
+    note 'another launch builds the frame-hold engine; starting the stock claude'
+    return 0
+  fi
+  # Another launch may have built it since this one looked.
+  if [[ ! -x $dir/$key/claude && ! -e $dir/$key.failed ]]; then
+    # A mv that fails with the copy in place: another launch, with no lock, moved its copy first.
+    if why=$(build_copy "$real" "$dir/.new-$$") \
+      && { mv -T -- "$dir/.new-$$" "$dir/$key" 2>/dev/null || [[ -x $dir/$key/claude ]]; }; then
+      read -r state 2>/dev/null <"$dir/$key/state" || state=''
+      [[ $state != hold:* ]] || note "the streaming-reply patch does not fit this claude (${state#hold: }); the frame hold alone is on"
+    else
+      why=${why##*$'\n'}
+      why=${why:-cannot move the copy into $dir}
+      printf '%s\n' "$why" 2>/dev/null >"$dir/$key.failed"
+      # A claude compiled ahead of time (2.1.339 on) holds no source to patch: the stock one starts with no note.
+      [[ $why == 'the engine differs' ]] || note "the frame-hold patch does not fit this claude ($why); starting the stock one"
+    fi
+    rm -rf -- "${dir:?}/.new-$$"
+  fi
+  rmdir -- "$lock" 2>/dev/null
+}
+
+# Sets ENGINE_BIN to the claude to start for the real claude $1, and
+# ENGINE_STATE to what it holds: "off" (Frame hold Off), "stream" (the frame
+# hold and the streaming reply), "hold: <why>" (the frame hold alone: the
+# streaming set does not fit) or "stock: <why>" (no patch), and ENGINE_SCROLL
+# to the copy's line 2 ("scroll" when the scroll set is in), ENGINE_SELECT to
+# its line 4 ("select" when the select set is in), ENGINE_TRIM to its line 5
+# ("trim" when the trim set is in). With Frame hold
+# On, ENGINE_BIN is the patched copy of this very binary (keyed by its size,
+# mtime and the patch build, so a Claude Code update gets a new copy), built
+# at the first launch; else, and on any fault, $1.
+function engine_for() {
+  local real=$1 config dir key
+  ENGINE_BIN=$real
+  ENGINE_STATE=off
+  ENGINE_SCROLL=''
+  ENGINE_SELECT=''
+  ENGINE_TRIM=''
+  config=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/claude-deck/config.json
+  if [[ -z ${HOME:-} || ! -f $config ]] || ! command -v jq >/dev/null \
+    || [[ $(jq -r '."layout.frameHold" == true or ."layout.outputHold" == true' "$config" 2>/dev/null) != true ]]; then
+    return 0
+  fi
+  ENGINE_STATE="stock: cannot stat $real"
+  key=$(stat -Lc "%s-%Y-$BUILD" -- "$real" 2>/dev/null) || return 0
+  dir=${XDG_CACHE_HOME:-$HOME/.cache}/claude-deck/engine
+  ENGINE_STATE="stock: cannot write $dir"
+  [[ -x $dir/$key/claude || -e $dir/$key.failed ]] || build_engine "$real" "$dir" "$key"
+  if [[ -x $dir/$key/claude ]]; then
+    ENGINE_BIN=$dir/$key/claude
+    ENGINE_STATE=''
+    { read -r ENGINE_STATE && read -r ENGINE_SCROLL && read -r _ && read -r ENGINE_SELECT && read -r ENGINE_TRIM; } 2>/dev/null <"$dir/$key/state" \
+      || ENGINE_STATE=${ENGINE_STATE:-hold: the copy has no state file}
+  elif [[ -e $dir/$key.failed ]]; then
+    read -r ENGINE_STATE 2>/dev/null <"$dir/$key.failed" || ENGINE_STATE=''
+    ENGINE_STATE="stock: ${ENGINE_STATE:-the patch does not fit}"
+  fi
+}
+
+# With the Key filter setting On in config $1 or the output hold asked for
+# ($2 is 1), python3 on PATH, a terminal on stdin and key-filter.py beside
+# this file (its real path): KEY_FILTER names it and CLAUDE_DECK_KEYFLAG the
+# flag file, <runtime dir or cache>/claude-deck/keyflag/<pid>.
+function key_filter() {
+  local config=$1 hold=$2 self dir keys
+  [[ -t 0 && -f $config ]] && command -v jq >/dev/null && command -v python3 >/dev/null || return 0
+  keys=$(jq -r '."select.keyFilter" == true' "$config" 2>/dev/null)
+  [[ $keys == true || $hold == 1 ]] || return 0
+  [[ -n ${XDG_RUNTIME_DIR:-} || -n ${XDG_CACHE_HOME:-} || -n ${HOME:-} ]] || return 0
+  self=$(realpath -- "$0" 2>/dev/null) || self=$0
+  [[ -f ${self%/*}/key-filter.py ]] || return 0
+  dir=${XDG_RUNTIME_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}}/claude-deck/keyflag
+  (umask 077 && mkdir -p -- "$dir") 2>/dev/null || return 0
+  KEY_FILTER=${self%/*}/key-filter.py
+  export CLAUDE_DECK_KEYFLAG=$dir/$$
+  if [[ $keys != true ]]; then
+    export CLAUDE_DECK_KEYS=off
+  elif [[ $(jq -r '."select.ctrlCDrop" == true' "$config" 2>/dev/null) == true ]]; then
+    export CLAUDE_DECK_CTRLC=drop
+  fi
+  [[ $hold != 1 ]] || export CLAUDE_DECK_HOLD=1
+}
+
+# Execs the claude $1 with arguments "${@:2}": through KEY_FILTER when
+# key_filter set it, which links SESSION_FILE (when set) under the claude's pid.
+function launch() {
+  [[ -z ${CLAUDE_DECK_KEYFLAG:-} ]] || exec python3 -I "$KEY_FILTER" "$CLAUDE_DECK_KEYFLAG" "$SESSION_FILE" "$@"
+  exec "$@"
+}
+
+function main() {
+  local real arg held dir file config hold=0
+  # Set below for the claude this launch starts: an inherited value would tell deck about another one.
+  unset CLAUDE_DECK_ENGINE CLAUDE_DECK_FRAMEHOLD CLAUDE_DECK_SCROLL CLAUDE_DECK_SELECT CLAUDE_DECK_TRIM CLAUDE_DECK_KEYFLAG CLAUDE_DECK_CTRLC CLAUDE_DECK_HOLD CLAUDE_DECK_KEYS
+  KEY_FILTER=''
+  SESSION_FILE=''
+  if ! real=$(find_real_claude); then
+    note 'no claude on PATH besides this wrapper'
+    exit 127
+  fi
+  # The Launch wrapper switch Off: the real claude plain. A config that cannot
+  # be read (no jq, bad JSON, no HOME) means On.
+  config=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/claude-deck/config.json
+  if [[ -f $config ]] && command -v jq >/dev/null \
+    && [[ $(jq -r '."plugins.launchWrapper" == false' "$config" 2>/dev/null) == true ]]; then
+    exec "$real" "$@"
+  fi
+  if [[ -n ${1:-} && $1 != *[[:space:]]* && $SUBCOMMANDS == *[[:space:]]"$1"[[:space:]]* ]]; then
+    exec "$real" "$@"
+  fi
+  # A print run (-p) draws no chat: the stock claude.
+  local print=0
+  for arg in "$@"; do
+    if [[ $arg == -p || $arg == --print ]]; then
+      print=1
+      break
+    fi
+  done
+  if ((print == 0)); then
+    engine_for "$real"
+    real=$ENGINE_BIN
+    export CLAUDE_DECK_FRAMEHOLD=$ENGINE_STATE
+    # Deck reads it to know the engine gives it the streaming reply.
+    [[ $ENGINE_STATE != stream ]] || export CLAUDE_DECK_ENGINE=$ENGINE
+    # Deck reads it to draw its scrollbar in the chat.
+    [[ $ENGINE_SCROLL != scroll ]] || export CLAUDE_DECK_SCROLL=1
+    # Deck reads it to draw its boxes with the select set's Box props.
+    [[ $ENGINE_SELECT != select ]] || export CLAUDE_DECK_SELECT=1
+    # Deck reads it to ask for the editor-like line ends in its boxes (selectTrim).
+    [[ $ENGINE_TRIM != trim ]] || export CLAUDE_DECK_TRIM=1
+    # Help and version draw no chat either: no key filter. Whole arguments: a prompt that names -h is no help run.
+    local help=0
+    for arg in "$@"; do
+      [[ $arg != -h && $arg != --help && $arg != -v && $arg != --version ]] || help=1
+    done
+    if ((help == 0)); then
+      # Frame hold On and no patched engine: the key filter holds the output in its place.
+      [[ $ENGINE_STATE != stock:* ]] || hold=1
+      key_filter "$config" "$hold"
+    fi
+  fi
+  for arg in "$@"; do
+    if [[ $arg == --settings || $arg == --settings=* ]]; then
+      launch "$real" "$@"
+    fi
+  done
+  if [[ -z ${HOME:-} ]]; then
+    note 'HOME is not set; starting without the held settings'
+    launch "$real" "$@"
+  fi
+  if ! held=$(read_held "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/claude-deck/claude-stored.json"); then
+    note 'the held settings do not read (needs jq); starting without them'
+    launch "$real" "$@"
+  fi
+  # Claude Code reads this switch from the process environment only: it ignores a settings file's env for it.
+  if [[ $(jq -r '.env.CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF // empty' <<<"$held" 2>/dev/null) == true ]]; then
+    export CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF=1
+  fi
+  # Written also when empty: the file tells deck this session came through here.
+  dir=${XDG_CACHE_HOME:-$HOME/.cache}/claude-deck/session-settings
+  file=$dir/$$.json
+  if ! (umask 077 && mkdir -p -- "$dir" && printf '%s\n' "$held" >"$file" && chmod 600 -- "$file") 2>/dev/null; then
+    note "cannot write $file; starting without the held settings"
+    launch "$real" "$@"
+  fi
+  SESSION_FILE=$file
+  if [[ $held == '{}' ]]; then
+    launch "$real" "$@"
+  fi
+  # exec keeps this pid, so the file's name is the session's pid (key-filter.py keeps it
+  # too and links the file under the pid of the claude it starts).
+  launch "$real" --settings "$file" "$@"
+}
+
+main "$@"

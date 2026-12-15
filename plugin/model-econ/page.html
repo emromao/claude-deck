@@ -1,0 +1,397 @@
+<!doctype html>
+<!-- The model-economics page template: page.py inlines the extract and the AA source line. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model economics</title>
+<style>
+  :root { --ink: #111827; --grey: #6b7280; --line: #e5e7eb; --green: #22c55e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f3f4f6; color: var(--ink); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .tabs button { font: inherit; padding: 6px 12px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; color: var(--ink); cursor: pointer; }
+  .tabs button[aria-selected="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 20px 24px; }
+  .head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+  h1 { margin: 0; font: 600 24px/1.25 Georgia, "Times New Roman", serif; }
+  .sub { margin: 4px 0 0; color: var(--grey); }
+  .controls { display: flex; gap: 12px; align-items: flex-start; }
+  .controls label { color: var(--grey); }
+  .controls select { font: inherit; margin-left: 4px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; margin: 16px 0 4px; color: #374151; font-size: 13px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .legend i { display: inline-block; }
+  .sw-quadrant { width: 14px; height: 14px; background: rgba(34, 197, 94, .12); border: 1px solid rgba(34, 197, 94, .5); border-radius: 2px; }
+  .sw-pareto { width: 24px; border-top: 2px dotted var(--grey); }
+  .sw-dot { width: 10px; height: 10px; border-radius: 50%; }
+  .chart-row { display: flex; gap: 16px; align-items: flex-start; }
+  .filter { flex: 0 0 150px; margin: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; }
+  .filter legend { color: var(--grey); padding: 0 4px; }
+  .filter label { display: block; white-space: nowrap; }
+  .legend [data-family] { cursor: default; }
+  .plot { position: relative; flex: 1; min-width: 0; }
+  #chart { width: 100%; height: auto; display: block; }
+  #chart text { font: 12px system-ui, -apple-system, "Segoe UI", sans-serif; fill: #374151; }
+  #chart .tick { fill: var(--grey); }
+  #chart .axis { fill: var(--grey); font-size: 13px; }
+  #chart circle { cursor: pointer; }
+  #chart circle:focus { outline: none; stroke: var(--ink); stroke-width: 2; }
+  .hover { position: absolute; z-index: 1; min-width: 200px; padding: 8px 10px; background: #fff; border: 1px solid #d1d5db;
+           border-radius: 6px; box-shadow: 0 4px 12px rgba(0, 0, 0, .12); font-size: 13px; pointer-events: none; }
+  .hover b { display: block; margin-bottom: 4px; }
+  .hover div { color: #374151; }
+  .toggle { margin-top: 8px; font: inherit; padding: 4px 10px; border: 1px solid #d1d5db; border-radius: 6px; background: #fff; cursor: pointer; }
+  .table-wrap { overflow-x: auto; margin-top: 8px; }
+  table { border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+  th, td { padding: 4px 8px; border-bottom: 1px solid var(--line); text-align: right; }
+  th:nth-child(-n+2), td:nth-child(-n+2) { text-align: left; }
+  th { color: var(--grey); font-weight: 600; vertical-align: bottom; }
+  th .sort { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: inherit; }
+  footer { margin-top: 16px; color: var(--grey); font-size: 12px; }
+  footer p { margin: 2px 0; }
+</style>
+</head>
+<body>
+<main>
+  <nav class="tabs" role="tablist" aria-label="Metric">
+    <button role="tab" data-metric="cost" aria-selected="true">Intelligence Index vs. Cost per Task</button>
+    <button role="tab" data-metric="time" aria-selected="false">Intelligence Index vs. Time per Task</button>
+    <button role="tab" data-metric="tokens" aria-selected="false">Intelligence Index vs. Output Tokens per Task</button>
+  </nav>
+  <section class="card">
+    <div class="head">
+      <div>
+        <h1 id="title"></h1>
+        <p id="subtitle" class="sub"></p>
+      </div>
+      <div class="controls">
+        <label>Range<select id="range">
+          <option value="7d">7 days</option>
+          <option value="30d">30 days</option>
+          <option value="90d">90 days</option>
+          <option value="all" selected>All time</option>
+        </select></label>
+        <label>Kind<select id="kind">
+          <option value="all" selected>All</option>
+          <option value="main">Main</option>
+          <option value="subagent">Subagent</option>
+          <option value="claude -p">claude -p</option>
+        </select></label>
+      </div>
+    </div>
+    <div id="legend" class="legend"></div>
+    <div class="chart-row">
+      <fieldset id="filter" class="filter"></fieldset>
+      <div id="plot" class="plot">
+        <svg id="chart" viewBox="0 0 960 540" role="img" aria-labelledby="title subtitle"></svg>
+        <div id="hover" class="hover" hidden></div>
+      </div>
+    </div>
+    <button id="toggle" class="toggle" aria-expanded="true" aria-controls="table-wrap">Hide table</button>
+    <div id="table-wrap" class="table-wrap"><table id="table"></table></div>
+    <footer>
+      <p id="totals"></p>
+      <p>Y: /*AA_SOURCE*/. X: per task, from the Claude Code transcripts; grades by Claude Haiku.</p>
+    </footer>
+  </section>
+</main>
+<script type="application/json" id="extract">/*EXTRACT*/</script>
+<script>
+'use strict'
+const EXTRACT = JSON.parse(document.getElementById('extract').textContent)
+// Equal to FAMILY_COLORS in deck/hooks/model-econ-chart.ts (test_page.py checks it), so the page and the terminal agree.
+const FAMILY_COLORS = { opus: '#d97757', sonnet: '#6a9bcc', haiku: '#c9a227', fable: '#b07cc6', glm: '#4fb3a9' }
+const OTHER_COLOR = '#9ca3af'
+const METRICS = {
+  cost: { title: 'Intelligence Index vs. Cost per Task (II vs CpT)', axis: 'Cost per Task (USD, log scale)', what: 'mean cost per task (USD)' },
+  time: { title: 'Intelligence Index vs. Time per Task (II vs TpT)', axis: 'Model Time per Task (seconds, log scale)', what: 'mean model time per task' },
+  tokens: { title: 'Intelligence Index vs. Output Tokens per Task (II vs OTpT)', axis: 'Output Tokens per Task (log scale)', what: 'mean output tokens per task' },
+}
+const RANGES = { '7d': 'the last 7 days', '30d': 'the last 30 days', '90d': 'the last 90 days', all: 'all time' }
+const KINDS = { all: 'main, subagent and claude -p tasks', main: 'main tasks', subagent: 'subagent tasks', 'claude -p': 'claude -p and SDK tasks' }
+const Y_MAX = 70
+// The plot box inside the SVG's 960 x 540 viewBox.
+const W = 960, H = 540, LEFT = 64, RIGHT = 24, TOP = 12, BOTTOM = 56
+const svg = document.getElementById('chart')
+// The parser gave the inline <svg> its namespace; reusing it keeps any URL out of the page.
+const NS = svg.namespaceURI
+const plot = document.getElementById('plot')
+const hover = document.getElementById('hover')
+// hidden: the model names unchecked in the filter; sort: the table column (-1 = extract order) and 1 asc / -1 desc.
+const state = { metric: 'cost', range: 'all', kind: 'all', hidden: new Set(), sort: { col: -1, dir: 1 } }
+
+/** A tick's text, as in the terminal chart: `$0.04`, `12 s`, `40K`. */
+function tickText(value, metric) {
+  const short = value >= 1e6 ? `${+(value / 1e6).toPrecision(3)}M` : value >= 1e3 ? `${+(value / 1e3).toPrecision(3)}K` : `${+value.toPrecision(3)}`
+  return metric === 'cost' ? `$${short}` : metric === 'time' ? `${short} s` : short
+}
+
+/** A value in the card, the table and the totals: money with cents, the rest as the ticks. */
+function valueText(value, metric) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  return metric === 'cost' ? `$${value >= 1 ? value.toFixed(2) : value.toPrecision(2)}` : tickText(value, metric)
+}
+
+/** The 1-2-5 values from the last one at or below `lo` to the first one at or above `hi`, two at least. */
+function steps(lo, hi) {
+  const all = []
+  for (let k = Math.floor(Math.log10(lo)) - 1; k <= Math.ceil(Math.log10(hi)) + 1; k++) {
+    for (const m of [1, 2, 5]) all.push(+(m * 10 ** k).toPrecision(1))
+  }
+  const first = all.filter((v) => v <= lo).length - 1
+  return all.slice(first, Math.max(first + 1, all.findIndex((v) => v >= hi)) + 1)
+}
+
+function el(tag, attrs, text) {
+  const node = document.createElementNS(NS, tag)
+  for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, v)
+  if (text !== undefined) node.textContent = text
+  return node
+}
+
+function html(tag, text, cls) {
+  const node = document.createElement(tag)
+  if (text !== undefined) node.textContent = text
+  if (cls) node.className = cls
+  return node
+}
+
+const color = (family) => FAMILY_COLORS[family] || OTHER_COLOR
+const view = () => ((EXTRACT.ranges || {})[state.range] || {})[state.kind]
+const shown = (rows) => rows.filter((p) => !state.hidden.has(p.name))
+const LABEL_H = 14
+
+/** Every dot and label of a family but `family` at opacity 0.15; no family restores them. */
+function dim(family) {
+  for (const n of svg.querySelectorAll('[data-family]')) n.style.opacity = family && n.dataset.family !== family ? 0.15 : ''
+}
+
+function drawLegend() {
+  const legend = document.getElementById('legend')
+  const item = (cls, label, bg) => {
+    const span = html('span')
+    const sw = html('i', undefined, cls)
+    if (bg) sw.style.background = bg
+    span.append(sw, label)
+    legend.append(span)
+  }
+  item('sw-quadrant', 'Most attractive quadrant')
+  item('sw-pareto', 'Pareto line')
+  for (const f of Object.keys(FAMILY_COLORS)) {
+    item('sw-dot', f === 'glm' ? 'GLM' : f.charAt(0).toUpperCase() + f.slice(1), FAMILY_COLORS[f])
+    const span = legend.lastChild
+    span.dataset.family = f
+    span.addEventListener('mouseenter', () => dim(f))
+    span.addEventListener('mouseleave', () => dim(null))
+  }
+}
+
+/** One checkbox per model name among the view's points, newest first; unchecking hides its dots and table rows. */
+function drawFilter(kind) {
+  const names = new Map()
+  for (const p of (kind && kind.points) || []) if (!names.has(p.name)) names.set(p.name, p.gen_order)
+  const box = document.getElementById('filter')
+  box.replaceChildren(html('legend', 'Models'))
+  for (const [name] of [...names].sort((a, b) => a[1] - b[1])) {
+    const label = html('label'), input = html('input')
+    input.type = 'checkbox'
+    input.checked = !state.hidden.has(name)
+    input.addEventListener('change', () => { state.hidden[input.checked ? 'delete' : 'add'](name); render() })
+    label.append(input, ` ${name}`)
+    box.append(label)
+  }
+}
+
+function showCard(p, dot) {
+  const m = state.metric
+  hover.replaceChildren(html('b', p.name ?? p.model))
+  const grades = Object.entries(p.grades || {}).map(([g, n]) => `${g} ${n}`).join(' · ')
+  const lines = [`Effort: ${p.effort || 'effort unknown'}`, `Served model: ${p.model}`, `Tasks: ${p.n}`,
+    `Mean: ${valueText(p[m + '_mean'], m)} · Median: ${valueText(p[m + '_median'], m)}`,
+    `Input tokens median: ${valueText(p.input_median, 'tokens')}`, `Intelligence Index: ${p.y}`, `Grades: ${grades}`, `Failed: ${p.failed}`]
+  // A main task's subagents are not in its cost; their spend shows here.
+  if (state.kind !== 'subagent') lines.push(`Subagent spend: ${valueText(p.sub_spend, 'cost')}`)
+  for (const line of lines) hover.append(html('div', line))
+  hover.hidden = false
+  const r = dot.getBoundingClientRect(), box = plot.getBoundingClientRect()
+  let left = r.right - box.left + 8
+  if (left + hover.offsetWidth > box.width) left = r.left - box.left - hover.offsetWidth - 8
+  hover.style.left = `${Math.max(0, left)}px`
+  hover.style.top = `${Math.max(0, r.top - box.top - hover.offsetHeight / 2)}px`
+}
+
+/** The upper-left frontier on `m`'s mean: by x ascending, a point kept when it is above every point kept so far. */
+function paretoFront(pts, m) {
+  const out = []
+  for (const p of [...pts].sort((a, b) => a[m + '_mean'] - b[m + '_mean'] || b.y - a.y)) if (!out.length || p.y > out[out.length - 1].y) out.push(p)
+  return out
+}
+
+/** Each point's label (highest first) at the first free spot beside its dot; none free hides it, the card still names it. */
+function placeLabels(pts, at, boxes) {
+  const free = (b) => b[0] >= LEFT && b[2] <= W - RIGHT && b[1] >= TOP && b[3] <= H - BOTTOM
+    && boxes.every((o) => b[2] <= o[0] || b[0] >= o[2] || b[3] <= o[1] || b[1] >= o[3])
+  for (const p of [...pts].sort((a, b) => b.y - a.y)) {
+    const [cx, cy] = at.get(p)
+    const text = el('text', { 'data-family': p.family }, p.label)
+    svg.append(text)
+    const w = text.getComputedTextLength(), h = LABEL_H
+    // The label box's top-left corner: right, left, above, below, upper-right, lower-right.
+    const spot = [[cx + 10, cy - h / 2], [cx - 10 - w, cy - h / 2], [cx - w / 2, cy - 10 - h], [cx - w / 2, cy + 10],
+      [cx + 8, cy - 8 - h], [cx + 8, cy + 8]].map(([x, y]) => [x, y, x + w, y + h]).find(free)
+    if (!spot) { text.remove(); continue }
+    text.setAttribute('x', spot[0])
+    text.setAttribute('y', spot[1] + 11)
+    boxes.push(spot)
+  }
+}
+
+function drawChart(kind) {
+  const m = state.metric
+  svg.replaceChildren()
+  hover.hidden = true
+  const pts = shown((kind && kind.points) || []).filter((p) => p[m + '_mean'] > 0 && Number.isFinite(p[m + '_mean']) && Number.isFinite(p.y))
+  const sy = (v) => TOP + (1 - v / Y_MAX) * (H - TOP - BOTTOM)
+  for (let v = 0; v <= Y_MAX; v += 10) {
+    svg.append(el('line', { x1: LEFT, x2: W - RIGHT, y1: sy(v), y2: sy(v), stroke: '#e5e7eb', 'stroke-dasharray': '2 3' }))
+    svg.append(el('text', { x: LEFT - 8, y: sy(v) + 4, 'text-anchor': 'end', class: 'tick' }, String(v)))
+  }
+  svg.append(el('text', { x: 16, y: (TOP + H - BOTTOM) / 2, transform: `rotate(-90 16 ${(TOP + H - BOTTOM) / 2})`, 'text-anchor': 'middle', class: 'axis' }, 'Artificial Analysis Intelligence Index'))
+  svg.append(el('text', { x: (LEFT + W - RIGHT) / 2, y: H - 12, 'text-anchor': 'middle', class: 'axis' }, METRICS[m].axis))
+  if (!pts.length) {
+    svg.append(el('text', { x: (LEFT + W - RIGHT) / 2, y: (TOP + H - BOTTOM) / 2, 'text-anchor': 'middle', class: 'axis' }, (kind && kind.points || []).length ? 'every model with a dot here is unchecked' : 'no data in this range'))
+    return
+  }
+  const xs = pts.map((p) => p[m + '_mean'])
+  const ticks = steps(Math.min(...xs), Math.max(...xs))
+  const lo = Math.log10(ticks[0]), hi = Math.log10(ticks[ticks.length - 1])
+  const sx = (v) => LEFT + ((Math.log10(v) - lo) / (hi - lo)) * (W - LEFT - RIGHT)
+  // Most attractive quadrant, as on AA's chart: the left half of the log X axis, the top half of the Y axis.
+  svg.prepend(el('rect', { x: LEFT, y: TOP, width: (W - RIGHT - LEFT) / 2, height: (H - BOTTOM - TOP) / 2, fill: '#22c55e', 'fill-opacity': 0.12 }))
+  for (const t of ticks) {
+    svg.append(el('line', { x1: sx(t), x2: sx(t), y1: TOP, y2: H - BOTTOM, stroke: '#e5e7eb', 'stroke-dasharray': '2 3' }))
+    svg.append(el('text', { x: sx(t), y: H - BOTTOM + 18, 'text-anchor': 'middle', class: 'tick' }, tickText(t, m)))
+  }
+  const front = paretoFront(pts, m)
+  if (front.length > 1) {
+    const line = front.map((p) => `${sx(p[m + '_mean'])},${sy(p.y)}`).join(' ')
+    svg.append(el('polyline', { points: line, fill: 'none', stroke: '#6b7280', 'stroke-width': 1.5, 'stroke-dasharray': '2 4' }))
+  }
+  const at = new Map(), boxes = []
+  for (const p of pts) {
+    const cx = sx(p[m + '_mean']), cy = sy(p.y)
+    at.set(p, [cx, cy])
+    boxes.push([cx - 8, cy - 8, cx + 8, cy + 8])
+    const dot = el('circle', { cx, cy, r: 7, fill: color(p.family), stroke: '#fff', 'stroke-width': 1.5, tabindex: 0,
+                               'data-family': p.family, 'aria-label': `${p.name ?? p.model}, ${p.effort || 'effort unknown'}` })
+    for (const ev of ['mouseenter', 'focus']) dot.addEventListener(ev, () => showCard(p, dot))
+    for (const ev of ['mouseleave', 'blur']) dot.addEventListener(ev, () => { hover.hidden = true })
+    svg.append(dot)
+  }
+  placeLabels(pts, at, boxes)
+}
+
+const ratio = (p, per) => (Number.isFinite(p.y) && per > 0 ? p.y / per : null)
+const oneDecimal = (v) => (v === null ? '–' : v.toFixed(1))
+const gradesText = (g) => `${g.success || 0}✓ ${g.partial || 0}~ ${(g.failed || 0) + (g.blocked || 0)}✗ ${g.ungraded || 0}?`
+// The table's columns, medians only: `key` sorts (null last), `text` shows it.
+const COLUMNS = [
+  { label: 'Model', key: (p) => p.name ?? p.model },
+  { label: 'Effort', key: (p) => p.effort || 'effort unknown' },
+  { label: 'Intel<br>Index', key: (p) => (Number.isFinite(p.y) ? p.y : null), text: (v) => (v === null ? '–' : v) },
+  { label: 'Tasks', key: (p) => p.n },
+  { label: 'Cost', key: (p) => p.cost_median, text: (v) => valueText(v, 'cost') },
+  { label: 'Time', key: (p) => p.time_median, text: (v) => valueText(v, 'time') },
+  { label: 'Input<br>tokens', key: (p) => p.input_median, text: (v) => valueText(v, 'tokens') },
+  { label: 'Output<br>tokens', key: (p) => p.tokens_median, text: (v) => valueText(v, 'tokens') },
+  { label: 'II vs<br>CpT', key: (p) => ratio(p, p.cost_median), text: oneDecimal },
+  { label: 'II vs<br>TpT', key: (p) => ratio(p, p.time_median / 60), text: oneDecimal },
+  { label: 'II vs<br>OTpT', key: (p) => ratio(p, p.tokens_median / 1000), text: oneDecimal },
+  { label: 'Grades', key: (p) => (p.grades || {}).success, text: (v, p) => gradesText(p.grades || {}) },
+  { label: 'Failed', key: (p) => p.failed },
+]
+
+/** Sort the table on column `i`: ascending first, a second click on the same column flips it. */
+function sortBy(i) {
+  state.sort = { col: i, dir: state.sort.col === i ? -state.sort.dir : 1 }
+  drawTable(view())
+}
+
+function drawTable(kind) {
+  const rows = shown((kind && kind.table) || [])
+  const { col, dir } = state.sort
+  if (COLUMNS[col]) {
+    rows.sort((r, s) => {
+      const a = COLUMNS[col].key(r), b = COLUMNS[col].key(s)
+      if (a == null || b == null) return (a == null) - (b == null)
+      return dir * (typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b)))
+    })
+  }
+  const table = document.getElementById('table')
+  const head = html('tr')
+  COLUMNS.forEach((c, i) => {
+    const th = html('th'), button = html('button', undefined, 'sort')
+    c.label.split('<br>').forEach((part, k) => button.append(...(k ? [html('br'), part] : [part])))
+    if (i === col) button.append(dir > 0 ? ' ▲' : ' ▼')
+    th.setAttribute('aria-sort', i === col ? (dir > 0 ? 'ascending' : 'descending') : 'none')
+    button.addEventListener('click', () => sortBy(i))
+    th.append(button)
+    head.append(th)
+  })
+  table.replaceChildren(head)
+  for (const p of rows) {
+    const tr = html('tr')
+    for (const c of COLUMNS) {
+      const v = c.key(p)
+      tr.append(html('td', String((c.text ? c.text(v ?? null, p) : v) ?? '')))
+    }
+    table.append(tr)
+  }
+  if (!rows.length) {
+    const tr = html('tr'), td = html('td', 'no data in this range')
+    td.colSpan = COLUMNS.length
+    tr.append(td)
+    table.append(tr)
+  }
+}
+
+function drawTotals(kind) {
+  const t = (kind && kind.totals) || {}
+  const money = (v) => valueText(typeof v === 'number' ? v : 0, 'cost')
+  document.getElementById('totals').textContent = `${t.tasks || 0} tasks · spend ${money(t.spend)} (main ${money(t.main_spend)}, `
+    + `claude -p ${money(t.print_spend)}, subagents ${money(t.sub_spend)}, undelivered ${money(t.undelivered_spend)}) · ${t.ungraded || 0} ungraded · `
+    + `${t.grade_tokens_today || 0} grade tokens today`
+}
+
+function render() {
+  const kind = view()
+  drawChart(kind)
+  drawTable(kind)
+}
+
+function draw() {
+  const kind = view()
+  for (const b of document.querySelectorAll('.tabs button')) b.setAttribute('aria-selected', String(b.dataset.metric === state.metric))
+  document.getElementById('title').textContent = METRICS[state.metric].title
+  document.getElementById('subtitle').textContent = `Artificial Analysis Intelligence Index vs. ${METRICS[state.metric].what}; `
+    + `one dot per served model and effort, ${KINDS[state.kind]} over ${RANGES[state.range]}. Generated ${EXTRACT.generated || 'never'}.`
+  drawFilter(kind)
+  render()
+  drawTotals(kind)
+}
+
+for (const b of document.querySelectorAll('.tabs button')) b.addEventListener('click', () => { state.metric = b.dataset.metric; draw() })
+for (const id of ['range', 'kind']) document.getElementById(id).addEventListener('change', (e) => { state[id] = e.target.value; draw() })
+document.getElementById('toggle').addEventListener('click', (e) => {
+  const wrap = document.getElementById('table-wrap')
+  wrap.hidden = !wrap.hidden
+  e.target.setAttribute('aria-expanded', String(!wrap.hidden))
+  e.target.textContent = wrap.hidden ? 'Show table' : 'Hide table'
+})
+drawLegend()
+draw()
+</script>
+</body>
+</html>

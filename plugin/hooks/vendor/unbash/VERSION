@@ -1,0 +1,5 @@
+unbash 6.0.4 (npm, ISC License, https://github.com/webpro-nl/unbash)
+tarball: unbash-6.0.4.tgz (the package names no git commit)
+integrity: sha512-t3OptUArewg9OpYGDskTSlxhyLDahfmZ4d36hE44Efb1y3HRLLpzsVqwH+AwBVymP4t7pP71xN+nnduudn2awA==
+shasum: f3993524853a81bc5610eaf83a6b3e9639d23c88
+files: dist/*.js and dist/*.d.ts unchanged, without printer.js, printer.d.ts, types.js and internal-types.js

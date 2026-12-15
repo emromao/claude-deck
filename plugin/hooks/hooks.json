@@ -1,0 +1,50 @@
+{
+  "modules": ["./register.tsx"],
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" sharedCheckout shared-checkout.py stop", "timeout": 15 }] },
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" finishLine finish-line.py", "timeout": 15 }] },
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" researchGate research-gate.py stop", "timeout": 5 }] }
+    ],
+    "SubagentStop": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" finishLine subagent-jobs.py", "timeout": 10 }] }
+    ],
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" sharedCheckout shared-checkout.py start", "timeout": 15 }] },
+      { "matcher": "startup|clear", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" updateCheck update-check.py show", "timeout": 10 }] },
+      { "matcher": "startup|clear", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" startBanner start-banner.py", "timeout": 5 }] },
+      { "matcher": "startup|clear", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" startBanner start-scan.py", "async": true }] },
+      { "matcher": "startup|clear|compact", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" localTime local-time.py", "timeout": 5 }] },
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" modelNotes model-notes.py", "timeout": 10 }] }
+    ],
+    "PostModelSwitch": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" modelNotes model-notes.py", "timeout": 10 }] }
+    ],
+    "SessionEnd": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" researchGate research-gate.py end", "timeout": 5 }] },
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" searchFirst research-gate.py end", "timeout": 5 }] },
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" sharedCheckout shared-checkout.py end", "timeout": 15 }] }
+    ],
+    "PreToolUse": [
+      { "matcher": "WebSearch|WebFetch", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" searchFirst research-gate.py pre", "timeout": 5 }] },
+      { "matcher": "Edit|Write|NotebookEdit|Bash", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" sharedCheckout shared-checkout.py gate", "timeout": 15 }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "WebSearch|WebFetch|mcp__.*", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" researchGate research-gate.py researched", "timeout": 5 }] },
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" searchFirst research-gate.py post", "timeout": 5 }] },
+      { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" syntaxCheck syntax-check.py", "timeout": 15 }] },
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "command -v python3 >/dev/null 2>&1 && python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/mcp-record.py\" || true", "timeout": 5 }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" searchFirst research-gate.py post", "timeout": 5 }] },
+      { "matcher": "mcp__.*", "hooks": [{ "type": "command", "command": "command -v python3 >/dev/null 2>&1 && python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/mcp-record.py\" || true", "timeout": 5 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" researchGate research-gate.py prompt", "timeout": 5 }] },
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" searchFirst research-gate.py prompt-reset", "timeout": 5 }] }
+    ],
+    "PermissionRequest": [
+      { "hooks": [{ "type": "command", "command": "f=\"${CLAUDE_PLUGIN_ROOT}/hooks/when-on.sh\"; test ! -f \"$f\" || sh \"$f\" subagentDeny subagent-deny.py", "timeout": 10 }] }
+    ]
+  }
+}

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# claude-peers — the live Claude Code sessions on this machine with their
+# topic, so a session sends a cross-session message to the 1 peer that works
+# on topic X instead of to every session (deck's Peer messages rule file
+# names this command).
+#
+# Output, 1 row per live session: <peer name> <status> <topic>
+#   peer name  the SendMessage address (ListAgents name)
+#   status     busy | idle | shell, from Claude Code's session file
+#   topic      the session's AI title; "?" when it has none yet (a new
+#              session before its first reply) or its transcript is missing
+#
+# shortcut: reads Claude Code's internal files (sessions/<pid>.json and the
+# transcript's "ai-title" line); an update that changes them prints "?",
+# upgrade when ListAgents shows a topic itself.
+# Version: 3
+# Last Changed: 2026-11-15 UTC
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+readonly CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+
+function topic_of() {
+  local sid="$1" t
+  for t in "${CLAUDE_DIR}"/projects/*/"${sid}".jsonl; do
+    [[ -f "${t}" ]] || continue
+    # grep from PATH, last match = newest title: macOS has no tac, NixOS no /usr/bin/grep
+    grep -aF '"type":"ai-title"' -- "${t}" | tail -n1 | jq -r '.aiTitle // empty'
+    return 0
+  done
+}
+
+function list_and_print_peers() {
+  local f pid name status sid topic
+  for f in "${CLAUDE_DIR}"/sessions/*.json; do
+    [[ -f "${f}" ]] || continue
+    pid="$(basename -- "${f}" .json)"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+    # shortcut: kill -0 counts a reused pid live, so a dead session whose pid
+    # was taken again can linger in the list; upgrade: compare the session
+    # file's procStart with /proc/<pid>/stat field 22.
+    kill -0 "${pid}" 2>/dev/null || continue
+    # "?" for every missing or empty field (jq's // alone keeps ""): an
+    # IFS=$'\t' read collapses an empty field (tab is IFS whitespace) and
+    # shifts the fields after it. jq's errors go nowhere — a malformed file
+    # just skips its session (read sees EOF).
+    IFS=$'\t' read -r name status sid \
+      < <(jq -r '[.name, .status, .sessionId | (. // "" | tostring) | if . == "" then "?" else . end] | @tsv' \
+        -- "${f}" 2>/dev/null) \
+      || continue
+    topic='?'
+    # || true: a transcript with no title (grep exits 1 under pipefail) is an
+    # unknown topic, never a fault.
+    [[ "${sid}" != '?' ]] && topic="$(topic_of "${sid}" || true)"
+    printf '%-22s %-6s %s\n' "${name}" "${status}" "${topic:-?}"
+  done
+}
+
+if ! command -v jq >/dev/null; then
+  printf 'claude-peers: jq is required\n' >&2
+  exit 1
+fi
+list_and_print_peers

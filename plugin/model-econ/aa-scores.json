@@ -1,0 +1,124 @@
+{
+  "source": "Artificial Analysis Intelligence Index v5.0.1: https://artificialanalysis.ai/leaderboards/models and its model pages under https://artificialanalysis.ai/models/releases/, read 2026-11-05 (Claude Fable 5.2 and GPT-6 Luna: read 2026-11-09; GPT-6 Luna has v5.0.1 values at high, xhigh and max only). Only v5.0.1 values: a deprecated model AA did not re-run on v5.0.1 (Claude Sonnet 5, Fable 5, Opus 4.8, Opus 4.7, Sonnet 4.6, GLM-4.5) has no score and stays in the table only.",
+  "date": "2026-11-05",
+  "index": "v5.0.1",
+  "scores": {
+    "claude-opus-5-5": {
+      "low": 35,
+      "medium": 48,
+      "high": 52,
+      "xhigh": 57,
+      "max": 59
+    },
+    "claude-sonnet-5-5": {
+      "low": 26,
+      "medium": 31,
+      "high": 42,
+      "xhigh": 50,
+      "max": 55
+    },
+    "claude-fable-5-2": {
+      "low": 54,
+      "medium": 56,
+      "high": 62,
+      "xhigh": 62,
+      "max": 65
+    },
+    "claude-fable-5-1": {
+      "low": 39,
+      "medium": 43,
+      "high": 47,
+      "xhigh": 50,
+      "max": 49
+    },
+    "claude-haiku-5-5": {
+      "low": 19,
+      "medium": 25,
+      "high": 30,
+      "xhigh": 35,
+      "max": 36
+    },
+    "claude-opus-5": {
+      "max": 44
+    },
+    "claude-haiku-4-5": {
+      "low": 3,
+      "medium": 4,
+      "high": 5,
+      "xhigh": 6,
+      "max": 7,
+      "*": 7
+    },
+    "glm-5.3": {
+      "low": 23,
+      "max": 32
+    },
+    "glm-5.3-flash": {
+      "low": 22,
+      "high": 25,
+      "max": 28
+    },
+    "gpt-6.1-sol": {
+      "low": 35,
+      "medium": 46,
+      "high": 50,
+      "xhigh": 52,
+      "max": 55
+    },
+    "gpt-6.1-terra": {
+      "non-reasoning": 31,
+      "low": 29,
+      "medium": 38,
+      "high": 42,
+      "xhigh": 45,
+      "max": 51
+    },
+    "gpt-6-luna": {
+      "high": 21,
+      "xhigh": 23,
+      "max": 28
+    }
+  },
+  "reference": {
+    "Gemini 4 Carbon": {
+      "low": 54,
+      "medium": 58,
+      "high": 60
+    },
+    "GPT-6 Astra": {
+      "low": 43,
+      "medium": 52,
+      "high": 55,
+      "xhigh": 55,
+      "max": 57
+    },
+    "GPT-6.1 Sol": {
+      "low": 35,
+      "medium": 46,
+      "high": 50,
+      "xhigh": 52,
+      "max": 55
+    },
+    "GPT-6.1 Terra": {
+      "non-reasoning": 31,
+      "low": 29,
+      "medium": 38,
+      "high": 42,
+      "xhigh": 45,
+      "max": 51
+    },
+    "Gemini 4 Argon": {
+      "high": 50
+    },
+    "Muse Wonder Full": {
+      "max": 50
+    },
+    "Muse Wonder": {
+      "high": 41,
+      "max": 44
+    },
+    "Kimi K3.1 Pro": {
+      "*": 46
+    }
+  }
+}
