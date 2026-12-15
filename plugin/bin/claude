@@ -34,8 +34,8 @@
 # unchanged. layout.outputHold is the old name of that hold: On reads as Frame hold On.
 # Deck's Launch wrapper switch Off (plugins.launchWrapper) skips all of it:
 # the real claude starts with the plain arguments.
-# Version: 28
-# Last Changed: 2026-12-14 UTC
+# Version: 30
+# Last Changed: 2026-12-15 UTC
 set -uo pipefail # no -e: a fault falls through to a plain launch
 
 # The first line of every copy of this file, so no copy execs another.
@@ -63,7 +63,7 @@ FILTER='(.held.value // {}) as $h
     # * merges the two env objects; + would keep only the second.
     * (if ($h.env | type) == "object" and ($h.env.CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF | type) == "string"
       then {env: {CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF: $h.env.CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF}} else {} end)
-  end'
+  end | if env.CLAUDE_DECK_CLI_MODEL == "1" then del(.model) else . end'
 
 function note() {
   printf 'claude-deck: %s\n' "$*" >&2
@@ -804,24 +804,60 @@ function launch() {
   exec "$@"
 }
 
+# Claude Code root options (2.1.337/341): a required argument consumes the
+# next token even if it starts with '-'; optional and extra variadic values do not consume options.
+function has_cli_model() {
+  local opt
+  while (($#)); do
+    opt=$1
+    [[ $opt =~ ^-[cp]+n$ ]] && opt=-n # a cluster ending in the required --name
+    case $opt in
+      --) break ;;
+      --model=?*) return 0 ;;
+      --model) [[ -n ${2:-} ]] && return 0 ;;
+      --add-dir|--advisor|--agent|--agent-color|--agent-id|--agent-name|--agent-type|--agents|\
+      --allowed-tools|--allowedTools|--append-subagent-system-prompt|\
+      --append-subagent-system-prompt-file|--append-system-prompt|--append-system-prompt-file|\
+      --attach-serve|--autocompact|--betas|--channels|--client-data-url|--correlation-id|\
+      --dangerously-load-development-channels|--debug-file|--deep-link-cwd-b64|--deep-link-last-fetch|\
+      --deep-link-repo|--disallowed-tools|--disallowedTools|--effort|--environment|--fallback-model|\
+      --fast-mode|--file|--forward-home-settings|--inherit-permission-mode|--initialize-fields|\
+      --input-format|--instruction-dirs|--json-schema|--launch-model-request|--lead-verify-key|\
+      --managed-settings|--max-budget-usd|--max-thinking-tokens|--max-turns|--mcp-config|\
+      --messaging-socket-path|--metadata|--name|--on-branch|--output-format|--parent-session-id|\
+      --permission-mode|--permission-prompt-tool|--permission-prompts|--plan-mode-instructions|\
+      --plugin-dir|--plugin-dir-no-mcp|--plugin-url|--pool|--prefill|--prefill-b64|--proactivity|\
+      --project-config-root|--ref|--remote-control-session-name-prefix|--resume-drops-turn|\
+      --resume-session-at|--rewind-files|--runner-declares|--sdk-url|--session-began-as-copy|\
+      --session-id|--setting-sources|--settings|--system-prompt|--system-prompt-file|\
+      --system-prompt-snapshot|--task-budget|--team-name|--teammate-mode|--thinking|\
+      --thinking-display|--tools|--tree-ready-file|--watch-artifact|--watch-artifact-no-autoreact|\
+      --workload|-n) shift ;;
+    esac
+    shift
+  done
+  return 1
+}
+
 function main() {
   local real arg held dir file config hold=0
   # Set below for the claude this launch starts: an inherited value would tell deck about another one.
-  unset CLAUDE_DECK_ENGINE CLAUDE_DECK_FRAMEHOLD CLAUDE_DECK_SCROLL CLAUDE_DECK_SELECT CLAUDE_DECK_TRIM CLAUDE_DECK_KEYFLAG CLAUDE_DECK_CTRLC CLAUDE_DECK_HOLD CLAUDE_DECK_KEYS
+  unset CLAUDE_DECK_CLI_MODEL CLAUDE_DECK_ENGINE CLAUDE_DECK_FRAMEHOLD CLAUDE_DECK_SCROLL CLAUDE_DECK_SELECT CLAUDE_DECK_TRIM CLAUDE_DECK_KEYFLAG CLAUDE_DECK_CTRLC CLAUDE_DECK_HOLD CLAUDE_DECK_KEYS
   KEY_FILTER=''
   SESSION_FILE=''
   if ! real=$(find_real_claude); then
     note 'no claude on PATH besides this wrapper'
     exit 127
   fi
+  if [[ -n ${1:-} && $1 != *[[:space:]]* && $SUBCOMMANDS == *[[:space:]]"$1"[[:space:]]* ]]; then
+    exec "$real" "$@"
+  fi
+  has_cli_model "$@" && export CLAUDE_DECK_CLI_MODEL=1
   # The Launch wrapper switch Off: the real claude plain. A config that cannot
   # be read (no jq, bad JSON, no HOME) means On.
   config=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/claude-deck/config.json
   if [[ -f $config ]] && command -v jq >/dev/null \
     && [[ $(jq -r '."plugins.launchWrapper" == false' "$config" 2>/dev/null) == true ]]; then
-    exec "$real" "$@"
-  fi
-  if [[ -n ${1:-} && $1 != *[[:space:]]* && $SUBCOMMANDS == *[[:space:]]"$1"[[:space:]]* ]]; then
     exec "$real" "$@"
   fi
   # A print run (-p) draws no chat: the stock claude.

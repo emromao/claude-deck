@@ -1,6 +1,6 @@
 {
   "name": "deck",
-  "version": "0.178.10",
+  "version": "0.178.12",
   "description": "Chat layout, status lines and a settings panel for Claude Code",
   "types": "./types/index.d.ts",
   "outputStyles": "./output-styles"

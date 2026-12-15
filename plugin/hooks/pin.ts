@@ -51,9 +51,9 @@ let pick: { effort?: string; model?: string } = {}
 // A /model or /fast of another plugin under way: its model switch is no pick.
 let otherCommand = false
 // What a model switch of this session may write to `model`: the settings object before it (read under
-// the lock), when it was read (ms), and the switch's requested model (null: the key removed). The key
+// the lock), when it was read (ms), and the switch's requested and resolved model (null request: the key removed). The key
 // goes back once, only while it holds that value; RESTORE_MS after the read the restore is off.
-let restore: { before: Record<string, unknown>; at: number; model?: string | null } | undefined
+let restore: { before: Record<string, unknown>; at: number; model?: string | null; resolved?: string } | undefined
 const RESTORE_MS = 60_000
 // ultrathink typed: 'next' until main's next turn, then that turn's id.
 let ultra: string | undefined
@@ -147,8 +147,8 @@ function levelOf(value: unknown): string | undefined {
 
 /** deck's rows as stored by deck (claude-stored.json), never settings.json: a value another session leaked there has no effect. */
 async function deckLevels($: EngineInterface): Promise<DeckLevels> {
-  const [held, stored] = await Promise.all([readHeld($).catch(() => undefined), readStored($)])
-  const model = held?.model
+  const [held, stored, cliModel] = await Promise.all([readHeld($).catch(() => undefined), readStored($), $.env.get('CLAUDE_DECK_CLI_MODEL')])
+  const model = cliModel === '1' ? undefined : held?.model
   return {
     model: typeof model === 'string' && model !== '' && model !== 'default' ? model : undefined,
     effort: levelOf(stored['claude.effort']?.value),
@@ -257,7 +257,7 @@ export async function switchStart($: EngineInterface): Promise<void> {
  * restore its requested model, an engine one (auto, resume) none.
  */
 export function modelSwitched(e: { source: string; requested_model: string | null; to_model: string }): boolean {
-  if (restore !== undefined && (e.source === 'command' || e.source === 'picker' || e.source === 'sdk')) restore = { ...restore, model: e.requested_model }
+  if (restore !== undefined && (e.source === 'command' || e.source === 'picker' || e.source === 'sdk')) restore = { ...restore, model: e.requested_model, resolved: e.to_model }
   if ((e.source !== 'command' && e.source !== 'picker') || otherCommand) return false
   pick = { ...pick, model: e.requested_model ?? e.to_model }
   return true
@@ -291,8 +291,12 @@ export async function restoreCheck($: EngineInterface): Promise<void> {
     if (now === undefined || text === undefined) return
     const change = changedPins(want.before, now).find(one => one.key === 'model')
     if (change === undefined) return
-    if (restore === want) restore = undefined
-    if (JSON.stringify(change.now) !== JSON.stringify(requested)) return
+    if (restore !== want) return
+    restore = undefined
+    // Only a bare known alias can be written in either engine spelling for this switch.
+    const aliasWrite = requested !== undefined && Object.hasOwn(MODEL_IDS, requested)
+      && (change.now === `claude-${requested}[1m]` || change.now === want.resolved)
+    if (change.now !== requested && !aliasWrite) return
     const merged = restoredText(text, [change])
     if (merged !== undefined) await writeWhole($, path, merged)
   })

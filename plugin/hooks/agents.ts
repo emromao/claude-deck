@@ -21,7 +21,7 @@ const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 export const BUILTIN_AGENTS: readonly string[] = ['general-purpose', 'Explore', 'Plan', 'claude-code-guide', 'statusline-setup']
 
 /** The agents deck builds into `<plugin root>/agents/`: listed even with no file and no rule (D11). */
-export const DECK_AGENTS: readonly string[] = ['deck:coder', 'deck:coder-expert', 'deck:manager']
+export const DECK_AGENTS: readonly string[] = ['deck:coder', 'deck:coder-expert', 'deck:coder-security', 'deck:coder-expert-security', 'deck:manager']
 
 /** The security coders' refusal text when the prompt has no filled `Authorization:` line; undefined: the dispatch may run. */
 export function authorizationGap(type: string, prompt: unknown): string | undefined {
