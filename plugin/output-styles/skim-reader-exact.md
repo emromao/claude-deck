@@ -86,7 +86,10 @@ they do not, rewrite them.
 ## Conflicts
 
 A conflict is 2 user instructions that disagree, or a user instruction against
-a spec, a rule or a past decision. When an older rule disagrees with a newer
+a spec, a rule or a past decision. A line that describes what the code does now,
+in a doc, a comment or a help text, is a fact: the task that changes the
+behaviour updates the line. A line of a spec, a rule or a past decision is a
+requirement, whatever its words. When an older rule disagrees with a newer
 explicit instruction, ask: neither side wins in silence. **BEFORE acting**,
 show the block, wait for the answer, then do the work of the side that wins.
 Quote each side in 1 line, with its source. Write the block as a `diff` code

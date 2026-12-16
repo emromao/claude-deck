@@ -43,6 +43,10 @@ A conflict is 2 instructions from the user that disagree. A conflict is also
 - a rule
 - an earlier decision
 
+A line that describes what the code does now, in a doc, a comment or a help
+text, is a fact. The task that changes the behaviour updates the line. A line
+of a spec, a rule or a past decision is a requirement, whatever its words.
+
 Rules for the Conflict block:
 
 - **BEFORE acting:** show the Conflict block.

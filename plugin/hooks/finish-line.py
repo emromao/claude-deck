@@ -15,7 +15,9 @@ one pass.
 Each worktree is judged as the clone's origin refs have it (never a fetch: the hook
 reaches no network): dirty, HEAD merged into base (`refs/remotes/origin/HEAD`'s target, else
 origin/main, else origin/master; none: the path is skipped), no upstream, ahead of upstream,
-pushed and not merged. A detached HEAD reports `detached` for its branch. A session branch left
+pushed and not merged. A clean worktree whose HEAD never moved (its reflog holds one commit) and
+whose base moved ahead has no commits of its own: it is reported as open, never as merged. A
+detached HEAD reports `detached` for its branch. A session branch left
 with no worktree that is merged is reported for deletion, local and remote.
 
 A question or a numbered FOR YOU hand-off in the last assistant message skips the check.
@@ -33,8 +35,8 @@ not fatal. Fails open: any exception, a bad payload or no git - exit 0,
 no output; git calls past DEADLINE_S (under the hook's 15 s timeout) - exit 0 and a one-line
 note. Standard library only.
 """
-# Version: 12
-# Last Changed: 2026-12-14 UTC
+# Version: 14
+# Last Changed: 2026-12-16 UTC
 
 import json
 import os
@@ -88,6 +90,9 @@ TAIL_LINES = (
     'Fetch first: origin refs are local, so "not merged" may be stale.',
 )
 UNTRACKED = ": untracked files only, no commits"
+# Reasons with nothing to ship end with one of these: they drop TAIL_LINES' first line.
+IDLE = "continue the task here, or remove the worktree and its branch if unused"
+LOST = "read `git reflog` there before you remove anything"
 # The tail when every reason is UNTRACKED: they replace TAIL_LINES' first line.
 SCRATCH_LINES = (
     "Scratch files: delete them, or keep them and name them in the reply.",
@@ -322,13 +327,24 @@ def tree_reasons(tree, is_cwd):
     _, tip = git(tree, "rev-parse", "--verify", "--quiet", base)
     if head.strip() and head.strip() == tip.strip():
         return []  # a fresh worktree at the base tip: no work happened here
+    _, name = git(tree, "rev-parse", "--abbrev-ref", "HEAD")
+    branch = name.strip()
+    label = "detached" if not branch or branch == "HEAD" else branch
     if git(tree, "merge-base", "--is-ancestor", "HEAD", base)[0] == 0:
+        # HEAD never moved here: the base only moved ahead, so nothing was merged from this tree.
+        moves = set(git(tree, "log", "-g", "--format=%H", "HEAD")[1].split())
+        if not moves:  # reflogs are off in this clone
+            return [f"{tree} ({label}): HEAD is in {shown}, no reflog to tell merged from unused; {IDLE}"]
+        if moves == {head.strip()}:
+            return [f"{tree} ({label}): no commits yet, {shown} moved ahead; {IDLE}"]
+        # A commit that was reset away, or a pruned one (the call fails), is not in the base.
+        code, lost = git(tree, "rev-list", "-n", "1", *sorted(moves), "--not", base)
+        if code != 0 or lost.strip():
+            return [f"{tree} ({label}): HEAD is in {shown}, but its reflog has commits that are not; {LOST}"]
         how = ("ExitWorktree with remove and delete the branch, local and remote" if is_cwd
                else "remove the worktree and its branch, local and remote")
         return [f"{tree}: merged into {shown}; {how}"]
-    _, name = git(tree, "rev-parse", "--abbrev-ref", "HEAD")
-    branch = name.strip()
-    if not branch or branch == "HEAD":  # a detached HEAD has no branch and no upstream
+    if label == "detached":  # a detached HEAD has no branch and no upstream
         return [f"{tree} (detached): not pushed; push and open a PR"]
     code, out = git(tree, "rev-parse", "--abbrev-ref", "--quiet", branch + "@{upstream}")
     upstream = out.strip() if code == 0 else ""
@@ -452,7 +468,11 @@ def stamp(deck, sid, reasons):
 def block_text(reasons):
     home = os.path.expanduser("~").rstrip("/") + "/"
     shown = ["~/" + reason[len(home):] if home != "/" and reason.startswith(home) else reason for reason in reasons]
-    tail = SCRATCH_LINES + TAIL_LINES[1:] if all(r.endswith(UNTRACKED) for r in reasons) else TAIL_LINES
+    scratch = [r for r in reasons if r.endswith(UNTRACKED)]
+    if len(scratch) + sum(r.endswith((IDLE, LOST)) for r in reasons) == len(reasons):
+        tail = (SCRATCH_LINES if scratch else ()) + TAIL_LINES[1:]
+    else:
+        tail = TAIL_LINES
     return f"\n{INDENT}".join([HEAD_LINE] + [f"- {reason}" for reason in shown] + list(tail))
 
 
