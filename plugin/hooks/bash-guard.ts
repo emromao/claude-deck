@@ -3,7 +3,7 @@
 // spelled, plus find on the whole disk and pkill -f. A recursive delete whose
 // every target lands strictly below a temp root runs. Pure: no I/O, the hook
 // reads the rows and the deny list and passes the path check. A command the
-// parser cannot read runs: check gives undefined.
+// parser cannot read runs: check gives undefined, and the hook logs it.
 import { commands, type Cmd } from './bash-parse'
 import type { DeckConfigValues } from '../types'
 
@@ -11,7 +11,7 @@ export type GuardRule = 'rmRf' | 'pushForce' | 'resetHard' | 'clean' | 'findRoot
 export type GuardOn = Record<GuardRule, boolean>
 
 const REASONS: Record<GuardRule, string> = {
-  rmRf: 'deck: a recursive delete is denied (Safety › recursive delete). Remove named paths without -r, rmdir empty dirs, use a path below /tmp, or ask the operator.',
+  rmRf: 'deck: a recursive delete is denied (Safety › recursive delete). Remove named paths without -r, rmdir empty dirs, use a literal absolute path below /tmp (or below /home/<user>, with Safety › rm -r in /home On), or ask the operator.',
   pushForce: 'deck: force push is denied (Safety › git push --force). Push without force, or ask the operator.',
   resetHard: 'deck: git reset --hard is denied (Safety › git reset --hard). Stash or branch instead, or ask the operator.',
   clean: 'deck: git clean is denied (Safety › git clean). Ask the operator.',
@@ -91,6 +91,9 @@ function findPaths(args: (string | undefined)[]): (string | undefined)[] {
   return paths
 }
 
+// -maxdepth 0, 1 or 2 reads a few dirs, never the whole disk.
+const shallow = (args: (string | undefined)[]): boolean => /^[012]$/.test(args[args.indexOf('-maxdepth') + 1] ?? '') && args.includes('-maxdepth')
+
 const findRootPath = (args: (string | undefined)[]): boolean => findPaths(args).some(a => a !== undefined && isRootPath(a))
 
 // find options that follow a symbolic link out of the tree it was given.
@@ -101,7 +104,7 @@ const FIND_FOLLOW = ['-L', '-H', '-follow']
  * None (no exception) when xargs runs it, as its input adds targets, or when find follows links. A find -exec rm
  * leaves out its {} args: the find's own paths are checked; with no other target it is no delete to judge here.
  */
-function deleteTargets({ name, args, exec, xargs, remote, findExec }: Cmd): (string | undefined)[] | undefined {
+function deleteTargets({ name, args, exec, xargs, remote, findExec, trap }: Cmd): (string | undefined)[] | undefined {
   let targets: (string | undefined)[] | undefined
   if (name === 'rm') {
     targets = rmRecursive(args) ? rmTargets(args) : undefined
@@ -111,6 +114,11 @@ function deleteTargets({ name, args, exec, xargs, remote, findExec }: Cmd): (str
     }
   }
   else if (name === 'find' && (args.includes('-delete') || exec?.includes('rm') === true)) targets = FIND_FOLLOW.some(one => args.includes(one)) ? [] : findPaths(args)
+  // shortcut: a trap's unread targets pass, as they are mostly the script's own mktemp dir; read the variable's assignment if one deletes more.
+  if (trap && !xargs && targets?.includes(undefined)) {
+    targets = targets.filter(t => t !== undefined)
+    if (targets.length === 0) targets = undefined
+  }
   return targets !== undefined && (xargs || remote) ? [] : targets
 }
 
@@ -142,7 +150,7 @@ const pkillFull = (args: (string | undefined)[]): boolean => {
 
 function ruleFor({ name, args }: Cmd): GuardRule | undefined {
   if (name === 'pkill' && pkillFull(args)) return 'pkillF'
-  if (name === 'find' && findRootPath(args)) return 'findRoot'
+  if (name === 'find' && findRootPath(args) && !shallow(args)) return 'findRoot'
   if (name === 'git') {
     const sub = gitSubcommand(args)
     if (sub?.sub === 'push' && forcePush(sub.rest)) return 'pushForce'
@@ -156,9 +164,15 @@ function ruleFor({ name, args }: Cmd): GuardRule | undefined {
 /**
  * The first blocked command wins; undefined when nothing blocks or the command is unread. `underTmp` says
  * whether an absolute path lands strictly below a temp root (the hook resolves it); without it no delete runs.
+ * `unread` gets the reason when the command is unread.
  */
-export async function check(command: string, on: GuardOn, underTmp: (path: string) => Promise<boolean> = async () => false): Promise<{ rule: GuardRule; reason: string } | undefined> {
-  const list = commands(command)
+export async function check(
+  command: string,
+  on: GuardOn,
+  underTmp: (path: string) => Promise<boolean> = async () => false,
+  unread?: (why: string) => void,
+): Promise<{ rule: GuardRule; reason: string } | undefined> {
+  const list = commands(command, false, unread)
   if (!list) return undefined
   for (const cmd of list) {
     const targets = on.rmRf ? deleteTargets(cmd) : undefined

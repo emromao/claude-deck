@@ -5,6 +5,7 @@ import { atom, read } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'
 
 import { cacheFile, parseCacheState } from './cache-guard'
+import { refreshCacheState } from './cache-state'
 import { claudeDir, DEFAULT_CONFIG } from './config'
 import { economyOn, fileId } from './economy'
 import { appendLine, logError } from './health-log'
@@ -94,9 +95,13 @@ async function fire($: EngineInterface, id: string, timer: Timer): Promise<void>
     try {
       done = await $.session.compact()
     } catch (err) {
+      if (String(err) === 'HooksError: deck: $.session.compact: a turn is in flight; the conversation compacts between turns') {
+        return await log($, id, { event: 'skip', reason: 'turn-in-flight' })
+      }
       logError($, 'deck: the idle compact: ' + err)
       return await log($, id, { event: 'skip', reason: 'compact-failed' })
     }
+    await refreshCacheState($)
     if ('skip' in done && done.skip) return await log($, id, { event: 'skip', reason: 'veto' })
     await log($, id, { event: 'compact', tokens })
     $.ui.toast('deck: compacted while idle, because Claude Code skipped its idle compaction.', { timeoutMs: 15000 })
@@ -113,6 +118,7 @@ async function arm($: EngineInterface, mine: number): Promise<void> {
   if ((await $.settings.read({ key: 'idleCompaction' }).catch(() => undefined)) === false ||
       (await $.settings.read({ key: 'autoCompactEnabled' }).catch(() => undefined)) === false ||
       await $.env.get('DISABLE_AUTO_COMPACT')) return
+  await refreshCacheState($)
   const expiresAtMs = await expiry($, id)
   if (expiresAtMs === undefined || fireAt(expiresAtMs) <= await $.clock.now()) return
   const floor = engineIdleFloor(await $.env.get('CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS'))

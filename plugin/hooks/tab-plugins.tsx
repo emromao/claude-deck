@@ -6,16 +6,15 @@ import type { EngineInterface } from 'claude-code'
 
 import { ROW_NOTES } from './claude'
 import { saveSetting } from './config'
-import { readManaged } from './forced'
+import { readFileLayers } from './forced'
 import { cut, labelWidth, NOTE_MAX } from './grid'
 import { DECK_LIST } from './list'
 import { marked, pressThen } from './panel-kit'
 import type { Kit } from './panel-kit'
-import { managedDenies, mcpDenied, mcpjsonOn, mergeMcpDenied, mergeMcpjson, mergePlugin, MODS, pluginOn, readPluginsTab, RECOMMENDED, recommendedState, setUserSkill, skillState, writeMerged } from './plugins'
+import { managedDenies, mcpDenied, mcpjsonOn, mergeMcpDenied, mergeMcpjson, mergePlugin, MODS, pluginDecider, pluginOn, readPluginsTab, RECOMMENDED, recommendedState, setUserSkill, skillState, writeMerged } from './plugins'
 import type { Recommended, SkillState } from './plugins'
 import { readPonytail, setPonytail } from './ponytail-config'
 import { filesOf, rulesOn, writeRules } from './rules'
-import { parseObject, readSettings } from './settings-file'
 import type { DeckSetting } from '../types'
 
 // The plugins section's red row: the last write's failure; '' after a good one.
@@ -64,14 +63,12 @@ export async function drawPlugins($: EngineInterface, kit: Kit): Promise<void> {
   // any row, so the whole tab draws at one label column; a missing file or folder is an empty part.
   const pluginEntries = ponytail.installed ? DECK_LIST.filter(one => one.section === 'plugins' && one.applies === 'ponytail') : []
   const ruleEntries = DECK_LIST.filter(one => one.section === 'plugins' && one.applies === 'rules')
-  const [settings, managed, tab, ...ruleLives] = await Promise.all([
-    readSettings($)
-      .then(read => parseObject(read.text))
-      .catch(() => undefined),
-    readManaged($),
+  const [layers, tab, ...ruleLives] = await Promise.all([
+    readFileLayers($),
     readPluginsTab($).catch(() => undefined),
     ...ruleEntries.map(entry => rulesOn($, filesOf(entry.key)).catch(() => false)),
   ])
+  const { user: settings, managed } = layers
   const servers = [...(tab?.userServers ?? []), ...(tab?.projectServers ?? [])]
   const wrapperEntry = DECK_LIST.find(one => one.key === 'plugins.launchWrapper')!
   const width = labelWidth([
@@ -149,7 +146,7 @@ export async function drawPlugins($: EngineInterface, kit: Kit): Promise<void> {
   const drawRecommended = (entries: readonly Recommended[], prefix: string): void => {
     for (const entry of entries) {
       const key = `${prefix}-${entry.key}`
-      const state = recommendedState(entry, tab?.plugins ?? [], settings)
+      const state = recommendedState(entry, tab?.plugins ?? [], layers)
       // No hint follows the state, so it takes the room it needs past the control column.
       body.push(gridRow(key, entry.label, width, <Text>{`  ${state.installed ? `Installed, ${state.on ? 'On' : 'Off'}` : 'Not installed'}`}</Text>, ''))
       for (const command of state.commands) note(`${key}-${command}`, `  ${command}`)
@@ -165,7 +162,12 @@ export async function drawPlugins($: EngineInterface, kit: Kit): Promise<void> {
   if (tab === undefined || tab.plugins.length === 0) note('none-plugins', 'No installed plugins.')
   else {
     for (const plugin of tab.plugins) {
-      onOff(`plugin-${plugin.key}`, plugin.name, pluginOn(plugin, settings), () => writeMerged($, text => mergePlugin(text, plugin.key, !pluginOn(plugin, settings))), plugin.marketplace)
+      const decided = pluginDecider(plugin, layers)
+      const locked = decided?.scope === 'managed'
+      // The switch is the user file's value, the one a press writes; a scope above it that names the plugin says so in the hint.
+      const isOn = locked ? decided.on : pluginOn(plugin, { user: settings })
+      const above = decided !== undefined && decided.scope !== 'user' ? `${decided.on ? 'On' : 'Off'} wins: ${decided.scope}` : undefined
+      onOff(`plugin-${plugin.key}`, plugin.name, isOn, locked ? undefined : () => writeMerged($, text => mergePlugin(text, plugin.key, !isOn)), locked ? ROW_NOTES.locked : (above ?? plugin.marketplace))
     }
   }
   body.push(heading('head-plugins-skills', 'Skills'))

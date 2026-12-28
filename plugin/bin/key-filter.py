@@ -2,19 +2,18 @@
 # claude-deck key filter: starts Claude Code with its stdin on a pty and turns
 # some keys into the chords deck's prompt selection hangs on, while a selection
 # shows (the flag file says so: absent or "off" nothing, "0" the feature on and
-# no selection, "1" a selection shows). Claude Code gives a mod no hook for a key
+# no selection, "empty" an empty native prompt, "1" a selection shows). Claude Code gives a mod no hook for a key
 # that makes no edit, and Ctrl+C is its own; this works over any terminal.
 # Only stdin goes through here: Claude's stdout and stderr stay the real
 # terminal, so its size and SIGWINCH come from it directly. With
-# CLAUDE_DECK_HOLD=1 (deck's Frame hold setting, on a claude that takes no
-# patch) the output passes through here too, and waits while deck's hold file
+# CLAUDE_DECK_HOLD=1 (deck's Frame hold setting) the output passes through here too, and waits while deck's hold file
 # says so. CLAUDE_DECK_KEYS=off: no key is turned. This process keeps
 # the launch wrapper's pid; Claude runs as its child, and
 # <session-settings dir>/<child pid>.json links to the wrapper's file for the
 # session's life. Any fault before Claude starts: the real claude runs stock.
 # Usage: key-filter.py <flagfile> <session-settings-file-or-empty> <claude> [args...]
-# Version: 8
-# Last Changed: 2026-12-10 UTC
+# Version: 9
+# Last Changed: 2026-12-18 UTC
 from __future__ import annotations
 
 import fcntl
@@ -30,7 +29,8 @@ ESC = b'\x1b'
 PASTE_START = ESC + b'[200~'
 PASTE_END = ESC + b'[201~'
 SEL = ('1',)
-ANY = ('0', '1')
+DRAFT = ('0', '1')
+ANY = (*DRAFT, 'empty')
 CTRL_C = (b'\x03', ESC + b'[99;5u')
 DROP_CTRL_C = os.environ.get('CLAUDE_DECK_CTRLC') == 'drop'
 KEYS_OFF = os.environ.get('CLAUDE_DECK_KEYS') == 'off'
@@ -55,8 +55,8 @@ TABLE = {
         ESC + b'[H', ESC + b'OH', ESC + b'[1~', ESC + b'[7~',
         ESC + b'[F', ESC + b'OF', ESC + b'[4~', ESC + b'[8~',
         ESC + b'[A', ESC + b'OA', ESC + b'[B', ESC + b'OB')},
-    ESC + b'[1;2A': (ANY, ESC + b'i'),
-    ESC + b'[1;2B': (ANY, ESC + b's'),
+    ESC + b'[1;2A': (DRAFT, ESC + b'i'),
+    ESC + b'[1;2B': (DRAFT, ESC + b's'),
     ESC + b'[3~': (SEL, b'\x7f'),
     # Claude Code suspends on Ctrl+Z before any key binding runs, so a ctrl+z chat:undo
     # binding never fires: Ctrl+Z sends Ctrl+_, the engine's default chat:undo key.

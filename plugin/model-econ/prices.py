@@ -2,23 +2,28 @@
 # prefix, so an Opus 4.x row never takes Opus 5.5's prices. A model id takes
 # the row of the LONGEST prefix it starts with (claude-opus-5-5 before
 # claude-opus-5); any other id has no price (None), never $0.
-# Version: 8
-# Last Changed: 2026-12-12 UTC
+# Version: 12
+# Last Changed: 2026-12-24 UTC
+import re
 
 # (prefix, input, output, cache write 5m, cache write 1h, cache read), USD per MTok.
 # The Anthropic rows are the Anthropic list prices
 # (claude-api skill + Claude Code 2.1.286 catalog, checked 2026-10-07; Haiku 5.5 from
 # https://platform.claude.com/docs/en/about-claude/pricing, fetched 2026-10-09), copied 2026-11-05;
-# Fable 5.2 and Mythos 5.2 from the same page, fetched 2026-11-19 (they share their rates).
+# Fable 5.2 and Mythos 5.2 from the same page, fetched 2026-11-19 (they share their rates);
+# Opus 5.6 from the Anthropic pricing table, checked 2026-12-21;
+# Sonnet 5.6 input and output from the Claude Code changelog, its cache rates those of Sonnet 5.5.
 _ROWS = (
     ("claude-fable-5-2", 8, 40, 10, 16, 0.20),
     ("claude-mythos-5-2", 8, 40, 10, 16, 0.20),
     ("claude-fable-5-1", 10, 50, 12.50, 20, 0.25),
+    ("claude-opus-5-6", 4, 20, 5, 8, 0.20),
     ("claude-opus-5-5", 4, 20, 5, 8, 0.20),
     ("claude-opus-5", 5, 25, 6.25, 10, 0.50),
     *((f"claude-opus-4-{n}", 5, 25, 6.25, 10, 0.50) for n in (5, 6, 7, 8)),
     # Opus 4 and 4.1; the bare Opus 4 id is dated (claude-opus-4-20250514).
     *((p, 15, 75, 18.75, 30, 1.50) for p in ("claude-opus-4-0", "claude-opus-4-1", "claude-opus-4-2025")),
+    ("claude-sonnet-5-6", 2, 10, 2.50, 4, 0.10),
     ("claude-sonnet-5-5", 2, 10, 2.50, 4, 0.10),
     ("claude-sonnet-5", 2, 10, 2.50, 4, 0.20),
     ("claude-sonnet-4", 3, 15, 3.75, 6, 0.30),  # 4-0 ... 4-6 and the dated bare id
@@ -61,7 +66,7 @@ _ROWS = (
 PRICE_ROWS = tuple(sorted(_ROWS, key=lambda r: -len(r[0])))  # longest prefix first
 
 # The model each Claude Code alias (opus, sonnet, ...) resolves to.
-ALIASES = {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
+ALIASES = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5", "fable": "claude-fable-5-2"}
 
 
 def price_row(model: str) -> "tuple | None":
@@ -77,14 +82,38 @@ def price_row(model: str) -> "tuple | None":
     return next((r for r in PRICE_ROWS if model.startswith(r[0])), None)
 
 
-FAST_MODELS = ("claude-opus-5-5", "claude-fable-5-2")
+# A Claude id's family, major and minor; a date after the version (claude-opus-4-20250514) is no minor.
+_VERSION = re.compile(r"claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)")
+
+
+def _version(model: str) -> "tuple | None":
+    """(family, (major, minor)) of a Claude id; None for another id."""
+    m = _VERSION.search(model or "")
+    return m and (m[1], (int(m[2]), int(m[3] or 0)))
+
+
+def newer_than_table(model: str) -> bool:
+    """Whether a Claude model is newer than each row of its family: with a row, it is priced as an
+    older model (claude-opus-5-7 takes the claude-opus-5 row)."""
+    found = _version(model)
+    known = [v[1] for v in (_version(row[0]) for row in PRICE_ROWS) if found and v and v[0] == found[0]]
+    return bool(known) and found[1] > max(known)
+
+
+FAST_MODELS = ("claude-opus-5-6", "claude-opus-5-5", "claude-fable-5-2")
+
+
+def cache_writes(usage: dict) -> "tuple[int, int]":
+    """(5m, 1h) cache write tokens. What the total holds beyond the split counts as 5m: a gateway can send a 0/0 split beside a total."""
+    split = usage.get("cache_creation")
+    split = split if isinstance(split, dict) else {}
+    w5, w1, total = (n if isinstance(n, (int, float)) else 0 for n in (
+        split.get("ephemeral_5m_input_tokens"), split.get("ephemeral_1h_input_tokens"), usage.get("cache_creation_input_tokens")))
+    return w5 + max(0, total - w5 - w1), w1
 
 
 def prompt_tokens(usage: dict) -> int:
-    split = usage.get("cache_creation")
-    writes = (sum(split.get(k) or 0 for k in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"))
-              if isinstance(split, dict) else usage.get("cache_creation_input_tokens") or 0)
-    return (usage.get("input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0) + writes
+    return (usage.get("input_tokens") or 0) + (usage.get("cache_read_input_tokens") or 0) + sum(cache_writes(usage))
 
 
 def rates(usage: dict, model: str) -> "tuple | None":
@@ -101,18 +130,9 @@ def rates(usage: dict, model: str) -> "tuple | None":
 
 
 def usage_cost(usage: dict, model: str) -> "float | None":
-    """USD for one message's usage at `model`'s row; None for a model with no row.
-
-    Cache writes split by `cache_creation` (5m / 1h); without the split every
-    write (`cache_creation_input_tokens`) prices as 5m.
-    """
+    """USD for one message's usage at `model`'s row; None for a model with no row."""
     row = rates(usage, model)
     if row is None:
         return None
-    split = usage.get("cache_creation")
-    if isinstance(split, dict):
-        w5, w1 = split.get("ephemeral_5m_input_tokens") or 0, split.get("ephemeral_1h_input_tokens") or 0
-    else:
-        w5, w1 = usage.get("cache_creation_input_tokens") or 0, 0
-    tokens = (usage.get("input_tokens") or 0, usage.get("output_tokens") or 0, w5, w1, usage.get("cache_read_input_tokens") or 0)
+    tokens = (usage.get("input_tokens") or 0, usage.get("output_tokens") or 0, *cache_writes(usage), usage.get("cache_read_input_tokens") or 0)
     return sum(n * rate for n, rate in zip(tokens, row)) / 1e6

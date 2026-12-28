@@ -19,7 +19,7 @@ const S = String.raw`\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f
 const LINES = /\r\n|[\n\x0b\x0c\r\x1c-\x1e\x85\u2028\u2029]/u
 const SPACES = new RegExp(`[${S}]+`, 'u')
 
-// script_suggest.py HEREDOC and CODE_HEREDOC; \b before a word is (?<![W]), after one (?![W]).
+// script_events.py HEREDOC and CODE_HEREDOC; \b before a word is (?<![W]), after one (?![W]).
 const HEREDOC = new RegExp(String.raw`(?<!<)<<(-?)[${S}]*(['"]?)([A-Za-z_][${W}]*)\2`, 'u')
 const INTERP = String.raw`(?<![${W}])(?:python3?|bash|sh|zsh|node|perl|ruby)(?:[${S}]+-[A-Za-z]+)*`
 const CODE_HEREDOC = new RegExp(
@@ -34,7 +34,7 @@ const VOLATILE: readonly [RegExp, string][] = [
   [new RegExp(String.raw`(?<![${W}])\p{Nd}+(?![${W}])`, 'gu'), '<n>'],
 ]
 
-/** script_suggest.py code_only: the command without the bodies of its data heredocs. */
+/** script_events.py code_only: the command without the bodies of its data heredocs. */
 export function codeOnly(command: string): string {
   const out: string[] = []
   let end: { word: string; tabs: boolean } | undefined
@@ -57,7 +57,7 @@ export function codeOnly(command: string): string {
   return out.join('\n')
 }
 
-/** script_suggest.py normalize: the set of lines, volatile tokens replaced and whitespace collapsed. */
+/** script_events.py normalize: the set of lines, volatile tokens replaced and whitespace collapsed. */
 export function normalize(command: string): Set<string> {
   for (const [pattern, token] of VOLATILE) command = command.replace(pattern, token)
   return new Set(command.split(LINES).map(line => line.split(SPACES).filter(Boolean).join(' ')).filter(Boolean))

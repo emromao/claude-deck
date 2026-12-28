@@ -7,10 +7,13 @@ import type { EngineInterface } from 'claude-code'
 import type { DeckConfigValues } from '../types'
 import { DEFAULT_CONFIG, isObject } from './config'
 import { TRIM_SH } from './economy'
-import { agentsModelCheck, codeModeCheck, configCheck, forcedCheck, frameHoldCheck, installCheck, keysCheck, leaderCheck, readInputs, statuslineCheck } from './health-checks'
+import { agentsModelCheck, codeModeCheck, configCheck, forcedCheck, frameHoldCheck, installCheck, keysCheck, leaderCheck, modelPricesCheck, modelTableCheck, readInputs } from './health-checks'
 import type { HealthCheck } from './health-checks'
+import { jobsCheck, readLastSuccess } from './health-jobs'
 import { healthDir, logError } from './health-log'
-import { bashCheck, errorsCheck, exitsCheck, grepCheck, logsCheck, procCheck, pythonCheck, readLogFacts } from './health-prereq'
+import { errorsCheck, exitsCheck, grepCheck, logsCheck, procCheck, pythonCheck, readLogFacts } from './health-prereq'
+import { keyCommandOf } from './model-econ'
+import { mainAnswered } from './pin'
 import { bump } from './redraw'
 import { ensureDir, runAtRoot, withFileLock, writeWhole } from './run'
 import { parseObject } from './settings-file'
@@ -21,39 +24,40 @@ export const HEALTH_TICK_MS = 60_000
 export const LOCK_STALE_MS = 120_000
 
 // The health logs each run cuts to their newest HEALTH_LOG_LINES lines: a hook-exits line is ~65 B,
-// an errors line a few hundred, so both stay far under logs.size's LOG_BAR.
+// an errors or unread-commands line a few hundred, so all stay far under logs.size's LOG_BAR.
 // shortcut: a line appended between the trim's tail and its mv is lost; the trim takes ms once per run.
-const HEALTH_LOGS: readonly string[] = ['hook-exits.jsonl', 'errors.jsonl']
+const HEALTH_LOGS: readonly string[] = ['hook-exits.jsonl', 'errors.jsonl', 'unread-commands.jsonl']
 const HEALTH_LOG_LINES = 5000
 
-/** `root`: the plugin root of the session that wrote it. */
-export type HealthResult = { time: number; checks: HealthCheck[]; lastPass: Record<string, number>; root: string }
+/** `root`: the plugin root of the session that wrote it; `late`: jobs.overdue's count per timer job in ms (none from an older release). */
+export type HealthResult = { time: number; checks: HealthCheck[]; lastPass: Record<string, number>; late?: Record<string, number>; root: string }
 export type HealthRow = { key: string; label: string; cell: string; hint: string; check: HealthCheck }
 type Outcome = 'off' | 'stale' | 'fresh' | 'busy' | 'ran'
 
 // The checks that judge the writing session's own release ($.plugin.root): another release's session
 // shows them, never counts or fixes them.
-// shortcut: prereq.bash, prereq.python, prereq.grep depend on PATH but count as
+// shortcut: prereq.python, prereq.grep depend on PATH but count as
 // machine-wide; a session with another PATH shows the writer's view until the next run.
-const BY_ROOT: readonly string[] = ['install.version', 'statusline.owner']
+const BY_ROOT: readonly string[] = ['install.version']
 const LABELS: Record<string, string> = {
   'install.version': 'Install',
   'config.parse': 'Config file',
-  'statusline.owner': 'Status line',
   'codemode.gate': 'Code Mode',
   'keys.text': 'Text keys',
   'keys.chat': 'Chat keys',
   'keys.leader': 'Leader keys',
   'forced.rows': 'Forced rows',
   'agents.models': 'Agent models',
+  'model.table': 'Model table',
+  'model.prices': 'Model prices',
   'engine.patch': 'Frame hold',
-  'prereq.bash': 'bash',
   'prereq.python': 'python3',
   'prereq.grep': 'grep -P',
   'prereq.proc': '/proc',
   'errors.recent': 'Errors',
   'logs.size': 'Log sizes',
   'hooks.exit': 'Hook exits',
+  'jobs.overdue': 'Timer jobs',
 }
 const CELLS: Record<string, string> = { pass: 'ok', problem: 'problem', info: 'info' }
 
@@ -90,7 +94,8 @@ function parseResult(text: string | undefined): HealthResult | undefined {
   try {
     const value: unknown = JSON.parse(text ?? '')
     if (isObject(value) && typeof value.time === 'number' && Array.isArray(value.checks) && value.checks.every(isCheck) && isObject(value.lastPass) && typeof value.root === 'string') {
-      return value as HealthResult
+      const late = Object.fromEntries(Object.entries(isObject(value.late) ? value.late : {}).filter(([, ms]) => typeof ms === 'number'))
+      return { ...value, late } as HealthResult
     }
   } catch {
     // Not JSON: no result.
@@ -98,7 +103,7 @@ function parseResult(text: string | undefined): HealthResult | undefined {
   return undefined
 }
 
-/** Every check in parallel, in the spec table's order; a check that throws is a problem. `lastPass` carries the previous one's. */
+/** Every check in parallel, in the spec table's order; a check that throws is a problem. `lastPass` and `late` carry the previous one's. */
 export async function runChecks($: EngineInterface, previous?: HealthResult): Promise<HealthResult> {
   const time = await $.clock.now()
   const inputs = readInputs($)
@@ -112,18 +117,19 @@ export async function runChecks($: EngineInterface, previous?: HealthResult): Pr
       return { id, status: 'problem', fact: `check failed: ${err instanceof Error ? err.message : String(err)}`, cause: '', fix: '' }
     }
   }
+  let late = previous?.late
   const checks = await Promise.all([
     guard('install.version', async () => installCheck(await inputs)),
     guard('config.parse', async () => configCheck(await inputs, previous?.lastPass['config.parse'], previous?.time)),
-    guard('statusline.owner', async () => statuslineCheck(await inputs)),
     guard('codemode.gate', async () => codeModeCheck(await inputs)),
     guard('keys.text', async () => keysCheck(await inputs, 'text')),
     guard('keys.chat', async () => keysCheck(await inputs, 'chat')),
     guard('keys.leader', async () => leaderCheck(await inputs)),
     guard('forced.rows', () => forcedCheck($)),
     guard('agents.models', async () => agentsModelCheck($, await values())),
+    guard('model.table', () => modelTableCheck(mainAnswered())),
+    guard('model.prices', async () => modelPricesCheck((await inputs).drift)),
     guard('engine.patch', async () => frameHoldCheck($, await values())),
-    guard('prereq.bash', async () => bashCheck($, await values())),
     guard('prereq.python', async () => pythonCheck($, await values())),
     guard('prereq.grep', () => grepCheck($)),
     guard('prereq.proc', async () => procCheck($, await values())),
@@ -133,10 +139,16 @@ export async function runChecks($: EngineInterface, previous?: HealthResult): Pr
     }),
     guard('logs.size', async () => logsCheck((await facts).files)),
     guard('hooks.exit', async () => exitsCheck((await facts).exits, await values())),
+    guard('jobs.overdue', async () => {
+      const inp = await inputs
+      const got = jobsCheck({ now: time, dir: inp.dir, gradeOn: keyCommandOf(inp.values) !== '', last: await readLastSuccess($, inp.dir), previous })
+      late = got.late
+      return got.check
+    }),
   ])
   const lastPass = { ...previous?.lastPass }
   for (const one of checks) if (one.status === 'pass') lastPass[one.id] = time
-  return { time, checks, lastPass, root: $.plugin.root }
+  return { time, checks, lastPass, late, root: $.plugin.root }
 }
 
 /** The version in this release's manifest; a missing or bad one is undefined. */
@@ -299,10 +311,10 @@ async function setIgnored($: EngineInterface, id: string, on: boolean): Promise<
   const file = `${dir}/ignored.json`
   // Read again first, under the file's lock: another session may have written an entry since this
   // one's last tick, and its write cannot land between this read and this write.
-  ignored = await withFileLock($, `${file}.lock.d`, async () => {
+  ignored = await withFileLock($, `${file}.lock.d`, async mine => {
     const rest = (await readIgnored($, dir)).filter(one => one.id !== id || one.fact !== ignoreFact(found))
     const next = on ? [...rest, { id, fact: ignoreFact(found) }] : rest
-    await writeWhole($, file, JSON.stringify(next))
+    await writeWhole($, file, JSON.stringify(next), mine)
     return next
   })
   bump($, 'panel')

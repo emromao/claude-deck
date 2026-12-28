@@ -2,7 +2,7 @@ import type { EngineInterface } from 'claude-code'
 
 import { claudeDir, isObject } from './config'
 import { cut } from './grid'
-import { countErrors, ERROR_GREP, ERROR_KINDS, TOOL_LINE, why } from './health-tab'
+import { countErrors, coveredText, ERROR_GREP, ERROR_KINDS, TOOL_LINE, why } from './health-tab'
 import type { ErrorsRead } from './health-tab'
 import { runAtRoot } from './run'
 
@@ -11,9 +11,9 @@ import { runAtRoot } from './run'
  *  sessions newest first, once each, and the newest line's cwd. */
 export type ErrorGroup = { kind: string; text: string; count: number; first: string; last: string; sessions: string[]; cwd: string }
 
-/** One grouping read: the groups (`capped`: the output was over the cap, so only the lines read
- *  are grouped), or why the read could not run. */
-export type ErrorGroupsRead = { groups: ErrorGroup[]; capped: boolean } | { error: string }
+/** One grouping read: the groups (`capped`: the output was over the cap or, with `since`, the time
+ *  was up, so only the lines read are grouped: all from that ISO time on), or why the read could not run. */
+export type ErrorGroupsRead = { groups: ErrorGroup[]; capped: boolean; since?: string } | { error: string }
 
 /** A tool result's text: the string content, or its text items joined by newlines (other item
  *  types are left out); any wrong shape is undefined. */
@@ -86,13 +86,13 @@ export function groupErrors(lines: readonly string[]): ErrorGroup[] {
   return [...groups.values()]
 }
 
-/** The second grep's pattern over the lines ERROR_GREP kept: its pieces, then the fields
+/** The pattern of the pieces of a line ERROR_GREP takes: its own, then the fields
  *  groupErrors reads besides them (an ended turn's text up to 2000 chars, the time, the session
  *  and the cwd). A whole line can be MBs (a tool result's output, twice); these pieces are not.
  *  Made on call, not at load: health-tab and this module import one another. */
 export const pieceGrep = (): string => `${ERROR_GREP}|"text":"([^"\\\\]|\\\\.){0,2000}"|"timestamp":"[^"]*"|"sessionId":"[^"]*"|"cwd":"([^"\\\\]|\\\\.)*"`
 
-/** The piece grep's `<line number>:<piece>` output rebuilt as one slim transcript line per input
+/** The index script's `<line number>:<piece>` output rebuilt as one slim transcript line per input
  *  line, holding what groupErrors reads (a failed tool result's text as string content), and the
  *  bare pieces countErrors reads. An ended text over 2000 chars has no piece: it groups as ''
  *  so the card's count and the groups agree. `capped`: the last line number's pieces go, its last piece cut. */
@@ -126,28 +126,69 @@ export function slimLines(out: readonly string[], capped: boolean): { lines: str
   return { lines, pieces: kept.map(([, piece]) => piece) }
 }
 
-/** The 7-day errors read, once per tab choice: one find+grep (ERROR_GREP) piped to a grep -no of
- *  pieceGrep() at root with a 20 s cap, for the groups (slimLines) and for the Errors card's counts
- *  (countErrors over the pieces). The pipe's exit is the last grep's (1: no match); stderr tells
- *  an unreadable file apart. Output over the cap keeps the groups and the counts of the lines
- *  read, both marked capped. Every failure is an error value of both. */
+// The whole errors read's time, and the transcripts one run takes: a run killed at the limit loses only its own.
+const READ_MS = 15_000
+// It doubles up to MAX_BATCH_FILES: small first batches answer in time while the index is cold, large ones save
+// Python starts once it is warm, and an output over the engine's 4 MiB would end the read.
+const BATCH_FILES = 25
+const MAX_BATCH_FILES = 200
+/** Any error kind's text, for the index script: it leaves out the failed tool results that hit no row of the table. */
+const kindGrep = (): string => ERROR_KINDS.map(one => `(?:${one.match.source})`).join('|')
+// Lists the transcripts of 7 days as `<mtime in s> <path>`, newest first: GNU and BusyBox stat take -c, BSD and macOS stat -f.
+const LIST_NEWEST = 'if stat -c %Y / >/dev/null 2>&1; then set -- "$1" -c "%Y %n"; else set -- "$1" -f "%m %N"; fi; find "$1" -name "*.jsonl" -mtime -7 -exec stat "$2" "$3" {} + | sort -rn'
+
+/** The 7-day errors read, once per tab choice: the transcripts newest first, a batch at a time. The
+ *  transcript index, which parses only bytes it has not seen, gives the pieces (pieceGrep) of the lines ERROR_GREP
+ *  takes and a kind counts, for the groups (slimLines) and for the Errors card's counts (countErrors over the pieces). After READ_MS, or on output over the cap, the
+ *  groups and the counts of what was read stay, both marked capped. Every failure is an error value of both. */
 export async function readErrors($: EngineInterface): Promise<{ counts: ErrorsRead; groups: ErrorGroupsRead }> {
   const both = (error: string) => ({ counts: { error }, groups: { error } })
   const dir = await claudeDir($).catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))))
   if (dir instanceof Error) return both(dir.message)
   // A fresh install has no projects folder yet: nothing to scan, and no error.
   if (!(await $.fs.exists(`${dir}/projects`))) return { counts: { counts: {} }, groups: { groups: [], capped: false } }
-  const run = await runAtRoot(
-    $,
-    ['sh', '-c', 'find "$1" -name "*.jsonl" -mtime -7 -exec grep -h -E "$2" {} + | grep -no -E "$3"', 'sh', `${dir}/projects`, ERROR_GREP, pieceGrep()],
-    { timeoutMs: 20_000 },
-  ).catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))))
-  if (run instanceof Error) return both(run.message)
-  if (run.exitCode > 1 || run.stderr.trim() !== '') return both(why(run))
-  const capped = run.isStdoutTruncated === true
-  const { lines, pieces } = slimLines(run.stdout.split('\n'), capped)
+  const start = await $.clock.now()
+  const run = (left: number, ...argv: string[]) =>
+    runAtRoot($, argv, { timeoutMs: left }).catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))))
+  const list = await run(READ_MS, 'sh', '-c', LIST_NEWEST, 'sh', `${dir}/projects`)
+  if (list instanceof Error) return both(list.message)
+  if (list.exitCode !== 0 || list.stderr.trim() !== '') return both(why(list))
+  const files = list.stdout.split('\n').flatMap(line => {
+    const space = line.indexOf(' ')
+    return space > 0 ? [{ seconds: Number(line.slice(0, space)), path: line.slice(space + 1) }] : []
+  })
+  // Over the cap the last path may be cut.
+  let capped = list.isStdoutTruncated === true
+  if (capped) files.pop()
+  let since: string | undefined
+  const lines: string[] = []
+  const pieces: string[] = []
+  const index = `${$.plugin.root}/skills/claude-audit/transcript_index.py`
+  for (let at = 0, size = BATCH_FILES; at < files.length; at += size, size = Math.min(size * 2, MAX_BATCH_FILES)) {
+    const left = READ_MS - ((await $.clock.now()) - start)
+    const batch = files.slice(at, at + size).map(one => one.path)
+    const read = left <= 0 ? new Error('timed out') : await run(left, 'python3', index, 'errors', '--home', dir, ERROR_GREP, pieceGrep(), kindGrep(), ...batch)
+    if (read instanceof Error) {
+      if (at === 0) return both(read.message)
+      // A file holds no line newer than its last write: from this one's on, every line was read.
+      since = new Date(files[at]!.seconds * 1000).toISOString()
+      capped = true
+      break
+    }
+    if (read.exitCode > 1 || read.stderr.trim() !== '') return both(why(read))
+    const cutOff = read.isStdoutTruncated === true
+    const slim = slimLines(read.stdout.split('\n'), cutOff)
+    // One at a time: a full batch's pieces are too many for one call's arguments.
+    for (const one of slim.lines) lines.push(one)
+    for (const one of slim.pieces) pieces.push(one)
+    if (cutOff) {
+      capped = true
+      break
+    }
+  }
   const counts = countErrors(pieces)
-  return { counts: capped ? { counts, capped } : { counts }, groups: { groups: groupErrors(lines), capped } }
+  const covers = since === undefined ? {} : { since }
+  return { counts: capped ? { counts, capped, ...covers } : { counts }, groups: { groups: groupErrors(lines), capped, ...covers } }
 }
 
 /** A group's span in UTC, as slices of its ISO times: `<date> <hh:mm> → <hh:mm>`, both dates when
@@ -167,11 +208,11 @@ function block(group: ErrorGroup): string {
 }
 
 /** The detail body for one kind: a block per group, newest first, blank-line apart; a capped read
- *  starts with `output over the cap`; no group is `none`; a failed read is `not read: <why>`. */
+ *  starts with `output over the cap` or the time it covers; no group is `none`; a failed read is `not read: <why>`. */
 export function errorBody(read: ErrorGroupsRead, kind: string): string {
   if ('error' in read) return `not read: ${read.error}`
   const blocks = read.groups.filter(group => group.kind === kind).map(block)
-  return [...(read.capped ? ['output over the cap'] : []), ...(blocks.length > 0 ? blocks : ['none'])].join('\n\n')
+  return [...(read.capped ? [read.since === undefined ? 'output over the cap' : coveredText(read.since)] : []), ...(blocks.length > 0 ? blocks : ['none'])].join('\n\n')
 }
 
 /** The ended row's hint: the newest ended text cut at 80; undefined with no read or no ended group. */

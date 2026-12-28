@@ -1,11 +1,12 @@
-# The hygiene collector: one CLI over a ~/.claude tree; subcommands land task by task.
-# Version: 39
-# Last Changed: 2026-12-14 UTC
+# The hygiene collector: one CLI over a ~/.claude tree (scan, latest, propose, list, apply, undo, decline).
+# Version: 41
+# Last Changed: 2026-12-24 UTC
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
 import fnmatch
+import functools
 import glob
 import hashlib
 import importlib.util
@@ -35,6 +36,7 @@ from _transcripts import (
     ts_parse,
     version_at_least,
 )
+from suggest_owner import BUILTIN
 
 SMALL_WINDOW = 200000
 BIG_WINDOW = 1000000
@@ -73,8 +75,6 @@ TOOL_INPUT_CAP = 120
 # shortcut: a file that would pass the cap is left out whole, user files first; raise it when proposals miss project rules
 RULES_TEXT_CAP = 120000
 REPEAT_MIN_CHARS = 160
-GAIN_FLOOR_CANDIDATES = 8
-GAIN_FLOOR_TEMPLATES = 3
 # Count key -> the catalogue's mining id; a candidate's kind is the id.
 MINE_IDS = {"repeated": "MIN-REP", "corrections": "MIN-COR", "frustration": "MIN-FRU"}
 FRUSTRATION_WORDS = ("fuck", "fucking", "wtf", "damn", "ffs", "shit", "porra", "caralho", "merda",
@@ -85,13 +85,6 @@ INTERRUPT_MARK = "[Request interrupted by user"
 CORRECTION_RE = re.compile(r"(?:don't|do not|i said|again|stop|não|pare|eu disse)\b", re.IGNORECASE)
 # A slash command with arguments: its args make the template; a bare command already is one.
 COMMAND_TEMPLATE_RE = re.compile(r"/\S+\s+\S")
-# Claude Code's own slash commands: a repeat of one is a setting, never a skill.
-# shortcut: a fixed list, add a name when Claude Code ships a new built-in command.
-BUILTIN_COMMANDS = frozenset((
-    "add-dir", "agents", "bug", "cd", "clear", "compact", "config", "context", "cost", "doctor",
-    "effort", "exit", "export", "fast", "help", "hooks", "ide", "init", "login", "logout", "mcp",
-    "memory", "model", "output-style", "permissions", "plugin", "release-notes", "resume",
-    "review", "rewind", "status", "statusline", "theme", "tui", "upgrade", "usage", "vim"))
 # A prompt a plugin submits in the operator's place.
 PLUGIN_MESSAGE_RE = re.compile(r"The \S+ plugin sent a message:")
 # 1 prompt in 2 session files this close together is 1 prompt, not a repeat.
@@ -116,6 +109,7 @@ CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
 IMPORT_RE = re.compile(r"(?:^|\s)@((?:[^\s\\]|\\ )+)")
 FRONTMATTER_RE = re.compile(r"---[ \t]*\n(.*?)^---[ \t]*$", re.DOTALL | re.MULTILINE)
 BLOCK_SCALAR_RE = re.compile(r"[>|][+-]?$")
+FM_ITEM_RE = re.compile(r"-(?:\s|$)")  # a block-list item with no indent, which belongs to the key above it
 
 # The skill and plugin checks (catalogue stages 4-7); the listing limits are the CLI's
 # (2.1.316): descriptions cut at 1,536 chars, a listing budget of window x 4 chars x fraction.
@@ -189,7 +183,7 @@ DEDUP_VERSION = "2.1.316"
 DEDUP_STUB = "File unchanged since last read"
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
-# Task 9: apply, undo, propose.
+# The edits: propose, apply, undo.
 SHAPE_KEYS = ("id", "check", "title", "gain_chars", "gain_tokens_est", "target", "action")
 EDIT_FIELDS = {"json-set": ("file", "path", "value"), "frontmatter-set": ("file", "key", "value"),
                "replace": ("file", "find", "replace")}
@@ -210,6 +204,14 @@ def window_for(model_id: str) -> int:
     if "1m" in model_id.lower() or (major and int(major.group(1)) >= 5):
         return BIG_WINDOW
     return SMALL_WINDOW
+
+
+def mtime(path):
+    # 0 for a file deleted since it was listed: a scan runs for minutes beside live sessions.
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
 
 
 def find_transcript(home, session_id):
@@ -502,8 +504,9 @@ def normalize_template(text):
 
 def not_typed(text):
     # A built-in slash command or a plugin's message: text the operator did not write as a prompt.
+    # A repeat of a built-in command is a setting, never a skill.
     command = re.match(r"/(\S+)", text)
-    return bool(command and command.group(1) in BUILTIN_COMMANDS or PLUGIN_MESSAGE_RE.match(text))
+    return bool(command and command.group(1) in BUILTIN or PLUGIN_MESSAGE_RE.match(text))
 
 
 def typed_prompts(home, days):
@@ -642,12 +645,6 @@ def mine(home, days, run_dir):
     return {"candidates": len(hits), **counts}
 
 
-def gain_ok(counts, distinct_templates):
-    # The Haiku pass is worth its cost only above this floor.
-    return (counts.get("candidates", 0) >= GAIN_FLOOR_CANDIDATES
-            or distinct_templates >= GAIN_FLOOR_TEMPLATES)
-
-
 def rule_files(home, run_dir):
     # One entry per rule file the rule check may cite or edit, {"path", "scope", "text"}:
     # the user set (the files.json paths, then the path-scoped user rules), then per distinct
@@ -709,15 +706,17 @@ def md_text(path):
 
 def frontmatter(text):
     # Top-level `key: value` pairs (raw strings) of a leading --- block; {} without one. An
-    # indented continuation (a folded or literal block, a list item) joins its key's value.
+    # indented continuation (a folded or literal block, a list item) joins its key's value, and so
+    # does a list item with no indent under a key with no inline value.
     m = FRONTMATTER_RE.match(text)
-    out, key = {}, None
+    out, key, bare = {}, None, False
     for line in m.group(1).splitlines() if m else ():
         kv = re.match(r"([A-Za-z][\w-]*)[ \t]*:[ \t]*(.*)$", line)
         if kv:
             key, value = kv.groups()
+            bare = not value.strip()
             out[key] = "" if BLOCK_SCALAR_RE.match(value.strip()) else value
-        elif key and line[:1] in (" ", "\t") and line.strip():
+        elif key and line.strip() and (line[:1] in (" ", "\t") or bare and FM_ITEM_RE.match(line)):
             out[key] = f"{out[key]} {line.strip()}".strip()
     return out
 
@@ -872,11 +871,15 @@ def check_files(ctx):
         props.append(proposal("MD-CAP", n, f"split {rel(path)}: the {chars - MD_CAP_CHARS} chars past the "
                               f"{MD_CAP_CHARS}-char cap never load", 0, rel(path), "split"))
 
-    def excludes(name):
-        v = settings.get(name, {}).get("claudeMdExcludes")
+    def globs(conf):
+        v = conf.get("claudeMdExcludes") if isinstance(conf, dict) else None
         return v if isinstance(v, list) and all(isinstance(g, str) for g in v) else None
 
-    known = (excludes("settings.json") or []) + (excludes("settings.local.json") or [])
+    names = ("settings.json", "settings.local.json")
+    # The project's own settings are only read here: an edit never targets them.
+    confs = [settings.get(n) for n in names] + [load_json(os.path.join(d, ".claude", n)) for n in names
+                                                for d in {str(ctx["cwd"]), str(project_root(ctx["cwd"]))}]
+    known = [g for conf in confs for g in globs(conf) or []]
     above = [p for p in ancestor_mds(ctx["cwd"])
              if not any(p == g or fnmatch.fnmatchcase(p, g) for g in known)]
     if above:
@@ -885,7 +888,7 @@ def check_files(ctx):
         old = settings.get("settings.json", {}).get("claudeMdExcludes")
         edit = None
         # shortcut: the absolute path is the glob; a path holding glob metacharacters needs escaping.
-        if "settings.json" not in ctx["absent"] and (old is None or excludes("settings.json") is not None):
+        if "settings.json" not in ctx["absent"] and (old is None or globs(settings["settings.json"]) is not None):
             edit = {"kind": "json-set", "file": target, "path": ["claudeMdExcludes"],
                     "value": list(dict.fromkeys((old or []) + above)), "old": old}
         props.append(proposal("MD-EXCLUDE", 1, f"exclude {len(above)} CLAUDE.md file(s) above the cwd",
@@ -1018,8 +1021,8 @@ def project_root(cwd):
 
 
 def skill_entries(ctx):
-    # The skills that load: <home>/.claude/skills/*/SKILL.md, then the cached plugin skills
-    # under an enabled plugin's install path (an older cached version never loads).
+    # The skills that load: <home>/.claude/skills/*/SKILL.md, then the plugin skills under an
+    # enabled plugin's install path, in the plugin cache or elsewhere (an older version never loads).
     claude = claude_dir(ctx["home"])
     installed, enabled = plugin_state(ctx)
     roots = {os.path.normpath(installed[pid]) + os.sep: pid for pid in enabled if installed[pid]}
@@ -1027,11 +1030,9 @@ def skill_entries(ctx):
     paths = [(p, None, "user") for p in user]
     project = project_root(ctx["cwd"]) / ".claude" / "skills"
     paths.extend((str(p), None, "project") for p in sorted(project.glob("*/SKILL.md")) if str(p) not in user)
-    for path in sorted(glob.glob(os.path.join(glob.escape(claude), "plugins", "cache", "**", "skills", "*",
-                                              "SKILL.md"), recursive=True)):
-        pid = next((pid for root, pid in roots.items() if path.startswith(root)), None)
-        if pid:
-            paths.append((path, pid, "plugin"))
+    found = {path: pid for root, pid in roots.items() if os.path.isabs(root)
+             for path in glob.glob(os.path.join(glob.escape(root), "**", "skills", "*", "SKILL.md"), recursive=True)}
+    paths.extend((path, found[path], "plugin") for path in sorted(found))
     calls, slash = ctx["agg"]["skill_calls"], ctx["agg"]["slash_uses"]
     out = []
     for path, pid, source in paths:
@@ -1061,7 +1062,7 @@ def session_model(agg):
     mains = [p for p, f in agg["files"].items() if f["kind"] == "main" and os.path.exists(p)]
     if not mains:
         return None
-    models = [m for m, _ in usage_rows(max(mains, key=os.path.getmtime))
+    models = [m for m, _ in usage_rows(max(mains, key=mtime))
               if isinstance(m, str) and not m.startswith("<")]  # <synthetic> rows ran no model
     return models[-1] if models else None
 
@@ -1228,7 +1229,7 @@ def check_plugins(ctx):
     if costed:
         rows.append(check_row("PLUG-COST", [f"{e['id']}: ~{e['always_on_tok']} tok" for e in costed]))
     now = time.time()
-    oldest = min((os.path.getmtime(p) for p in agg["files"] if os.path.exists(p)), default=now)
+    oldest = min((t for t in map(mtime, agg["files"]) if t), default=now)
     days = int((now - oldest) // 86400)
     # The /plugin "not used recently" bar: an idle verdict needs 14 days and 10 sessions of data.
     observed = days >= IDLE_DAYS and agg["sessions"] >= IDLE_SESSIONS
@@ -1331,10 +1332,14 @@ def missing_paths(command, home):
 
 
 def matcher_hits(matcher, names):
-    # Whether a tool-event matcher matches an observed tool name (the CLI tests it as a regex);
-    # empty or * matches all, and one that does not compile is never judged.
+    # Whether a tool-event matcher matches an observed tool name: a plain name or a |-list names
+    # whole tools, anything else is a regex; empty or * matches all, and one that does not compile
+    # is never judged. Task is Agent's old name.
     if not isinstance(matcher, str) or matcher in ("", "*"):
         return True
+    if re.fullmatch(r"[\w|]+", matcher):
+        wanted = set(matcher.split("|"))
+        return any(n in wanted or n == "Agent" and "Task" in wanted for n in names)
     try:
         rx = re.compile(matcher)
     except re.error:
@@ -1521,7 +1526,9 @@ def check_config(ctx):
     bare = [a for a in agents if {"model", "effort"} & set(a["missing"])]
     found("CFG-AGENTCFG", [f"{disp(home, a['path'])}: no {', '.join(a['missing'])}" for a in bare])
     for a in bare:
-        add("CFG-AGENTCFG", f"set {', '.join(a['missing'])} in {disp(home, a['path'])} if its work is "
+        # tools and maxTurns limit the agent: the row names them, the advice never sets them
+        unset_keys = [k for k in a["missing"] if k in ("model", "effort")]
+        add("CFG-AGENTCFG", f"set {', '.join(unset_keys)} in {disp(home, a['path'])} if its work is "
             "mechanical: it inherits the session model", 0, disp(home, a["path"]), "set frontmatter")
     entries = loaded_files(home)[0]
     md_chars = sum(e["chars"] for e in entries)
@@ -2051,8 +2058,6 @@ def route_sources(home, rows, proposals):
                      "detail": f"{routed} proposal targets are installed copies of a source file"})
 
 
-# The check registry: later tasks append their check_<area> functions here; each
-# takes ctx and returns (check rows, proposals).
 def check_context(ctx):
     # CTX-START: the measured /context categories and the workspace's start median; CTX-GAP when
     # the start holds CTX_GAP_MIN tokens or more that /context does not list.
@@ -2083,6 +2088,7 @@ def check_context(ctx):
     return rows, props
 
 
+# The check registry, in report order: each takes ctx and returns (check rows, proposals).
 CHECKS = [check_files, check_skills, check_plugins, check_config, check_tokens, check_subagents, check_agent_descriptions, check_context]
 
 
@@ -2133,11 +2139,22 @@ def declined_path(home):
     return os.path.join(hygiene_dir(home), "declined.json")
 
 
-def decline_key(p):
-    # The same advice in a later run: the check, the target, and the find text (else the title).
-    edit = p.get("edit") if isinstance(p.get("edit"), dict) else {}
-    basis = edit["find"] if isinstance(edit.get("find"), str) else str(p.get("title"))
-    return f"{p.get('check')}|{p.get('target')}|{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:12]}"
+def decline_keys(p):
+    # (the key of the same advice in a later run, the key an older declined.json holds). The key: the
+    # check, the target, and the find text, else what the edit sets, else the title with its counts
+    # masked. A count stands alone between spaces, so a digit in a name or a path stays.
+    # shortcut: 2 advice titles that differ only in a lone number share a key; add the number's
+    # meaning to the basis when a real pair shows up.
+    edit, title = p.get("edit") if isinstance(p.get("edit"), dict) else {}, str(p.get("title"))
+    old = basis = title
+    if isinstance(edit.get("find"), str):
+        old = basis = edit["find"]
+    elif edit_ok(edit):
+        basis = json.dumps([edit["kind"], edit.get("path", edit.get("key")), edit["value"]], sort_keys=True)
+    else:
+        basis = re.sub(r"(?<![^\s(])\d[\d.,]*[KMG]?%?(?=[\s,)]|$)", "#", title)
+    return tuple(f"{p.get('check')}|{p.get('target')}|{hashlib.sha256(b.encode('utf-8')).hexdigest()[:12]}"
+                 for b in (basis, old))
 
 
 def load_declined(home):
@@ -2158,7 +2175,7 @@ def decline(home, run_dir, ids):
         if p is None:
             lines.append(f"{pid}: not in proposals.json")
             continue
-        keys[decline_key(p)], added = f"{pid} · {p.get('title')}", True
+        keys[decline_keys(p)[0]], added = f"{pid} · {p.get('title')}", True
         lines.append(f"{pid}: declined")
     if added:
         write_atomic(declined_path(home), (json.dumps(keys, indent=1, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -2171,6 +2188,19 @@ def stamp():
 
 def new_run_dir(home):
     return new_dir(hygiene_dir(home), stamp())
+
+
+def latest(home, max_age_s):
+    # The newest scan run dir of this cwd with a summary.json under max_age_s old, or None: a scan
+    # reads the cwd's files and settings, so another project's run is never reused.
+    cwd, root = host_env()[0], hygiene_dir(home)
+    for name in sorted(os.listdir(root) if os.path.isdir(root) else (), reverse=True):
+        path = os.path.join(root, name)
+        summary = os.path.join(path, "summary.json")
+        if BACKUP_TS_RE.fullmatch(name) and time.time() - mtime(summary) < max_age_s \
+                and dig(load_json(summary), ["cwd"]) == cwd and is_run_dir(home, path):
+            return path
+    return None
 
 
 def write_run_dir(home, summary, details, run_dir=None):
@@ -2215,7 +2245,7 @@ def scan(home, days):
     mains = [path for path, kind in files if kind == "main"]
     gate = {"pct": None}
     if mains:
-        newest = max(mains, key=os.path.getmtime)
+        newest = max(mains, key=mtime)
         gate = {"pct": gate_pct(home, os.path.basename(newest)[: -len(".jsonl")])["pct"]}
     counts = mine(home, days, run_dir)
     rule_files(home, run_dir)
@@ -2233,7 +2263,6 @@ def scan(home, days):
         # proposals.json keeps each edit; its old/value lists would unbound the summary.
         "proposals": [{k: v for k, v in p.items() if k != "edit"} for p in proposals],
         "mine": counts,
-        "token_budget": {"haiku_cap_usd": 1.0},
     }
     write_run_dir(home, summary, {"doctor": text, "proposals": proposals, "context_md": ctext,
                                   "context": parsed, "prompt_scope": scope}, run_dir)
@@ -2274,7 +2303,9 @@ def edit_scope(home, run_dir):
     for data in (load_json(os.path.join(run_dir, "files.json")), load_json(os.path.join(run_dir, "skills.json")),
                  load_json(os.path.join(run_dir, "rules.json")),
                  config.get("agents") if isinstance(config, dict) else None):
-        paths += [e.get("path") for e in data if isinstance(e, dict)] if isinstance(data, list) else []
+        # a skill of a plugin is the plugin's file, wherever it is installed
+        paths += [e.get("path") for e in data if isinstance(e, dict) and not e.get("plugin")] \
+            if isinstance(data, list) else []
     read = {os.path.normpath(p) for p in paths if isinstance(p, str) and os.path.isabs(p)}
     return read | {mapping[p] for p in read if p in mapping and os.path.isabs(mapping[p])}, mapping
 
@@ -2340,25 +2371,48 @@ def json_set(text, path, value, old):
 
 def frontmatter_set(text, key, value, old=...):
     # `key: <value as JSON>` in the leading --- block: the first top-level line of key (with its
-    # indented continuation) replaced, any later one dropped, else the line appended to the block.
+    # indented continuation, or its list items with no indent) replaced, any later one dropped, else
+    # the line appended to the block. Refused when the new block no longer parses.
     m = FRONTMATTER_RE.match(text)
     if not m:
         return None, "the file has no frontmatter"
     if old is not ... and frontmatter(text).get(key) not in (old, json.dumps(value)):
         return None, f"the value at {json.dumps(key)} changed since the scan"
     line, out, placed, skip = f"{key}: {json.dumps(value)}\n", [], False, False
-    block = False
+    block = bare = False
     for row in m.group(1).splitlines(True):
-        if skip and (row[:1] in (" ", "\t") or block and not row.strip()):
+        if skip and (row[:1] in (" ", "\t") or block and not row.strip() or bare and FM_ITEM_RE.match(row)):
             continue
         skip = re.match(rf"{re.escape(key)}[ \t]*:", row) is not None
         block = skip and row.split(":", 1)[1].lstrip().startswith(("|", ">"))
+        bare = skip and not row.split(":", 1)[1].strip()
         if not skip:
             out.append(row)
         elif not placed:
             out.append(line)
             placed = True
-    return text[:m.start(1)] + "".join(out) + ("" if placed else line) + text[m.end(1):], None
+    new = text[:m.start(1)] + "".join(out) + ("" if placed else line) + text[m.end(1):]
+    if not frontmatter_holds(new, key, value):
+        return None, "the frontmatter would not parse after the edit"
+    return new, None
+
+
+def frontmatter_holds(text, key, value):
+    # Whether the block reads back: key holds exactly value, and each top-level row is a key, a
+    # comment or a list item under a key with no inline value.
+    bare = False
+    for row in FRONTMATTER_RE.match(text).group(1).splitlines():
+        if not row.strip() or row[0] in " \t#":
+            continue
+        if FM_ITEM_RE.match(row):
+            if not bare:
+                return False
+        elif ":" in row:
+            tail = row.split(":", 1)[1].strip()
+            bare = not tail or tail[0] in "#&!"  # a comment, an anchor or a tag before the list
+        else:
+            return False
+    return frontmatter(text).get(key) == json.dumps(value)
 
 
 def edited(text, edit, rerun=True):
@@ -2393,17 +2447,17 @@ def overlap_why(text, find, replace):
     return None
 
 
-def backed_up_with(home, path, find):
-    # True when a past apply backed path up while it held find: the find text gone is then a
-    # rerun of this replace, not a stale find.
+def backup_texts(home):
+    # {original path: [its text in each backup]} over every past apply.
+    texts = {}
     for m in glob.glob(os.path.join(glob.escape(hygiene_dir(home)), "backup-*", "manifest.json")):
         data = load_json(m)
         for e in data if isinstance(data, list) else []:
-            if isinstance(e, dict) and e.get("original") == path and isinstance(e.get("copy"), str):
+            if isinstance(e, dict) and isinstance(e.get("original"), str) and isinstance(e.get("copy"), str):
                 text = read_utf8(os.path.join(os.path.dirname(m), os.path.basename(e["copy"])))[1]
-                if text is not None and find in text:
-                    return True
-    return False
+                if text is not None:
+                    texts.setdefault(e["original"], []).append(text)
+    return texts
 
 
 def read_utf8(path):
@@ -2438,6 +2492,31 @@ def write_atomic(path, data):
         raise
 
 
+def judge(home, edit, scope, raw, texts, backups):
+    # (the real path the edit writes, whether that is a mapped source, the text after the edit, None)
+    # or (.., None, why); a text equal to texts[real] means the edit is already in place. A file is read
+    # into raw and texts once; backups() gives backup_texts.
+    real, mapped, why = edit_target(home, edit, scope)
+    if why:
+        return real, mapped, None, why
+    if real not in texts:
+        raw[real], texts[real] = read_utf8(real)
+    new, why = edited(texts[real], edit) if texts[real] is not None else (None, NOT_TEXT)
+    if why:
+        return real, mapped, None, why
+    try:
+        new.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate, valid as a JSON escape only
+        return real, mapped, None, "the edited text does not encode as UTF-8"
+    # The find text gone is a rerun of this replace only when a past apply backed the file up
+    # while it held that text; else the find is stale.
+    find = edit.get("find")
+    if new == texts[real] and isinstance(find, str) and find not in new \
+            and not any(find in text for text in backups().get(real, [])):
+        return real, mapped, None, "the find text occurs 0 times, not once"
+    return real, mapped, new, None
+
+
 def apply_proposals(home, run_dir, ids):
     # The approved proposals' edits, one line per id. Every check runs on the current text of
     # the file the edit writes (the mapped source when mapped) before any write; then every
@@ -2446,6 +2525,7 @@ def apply_proposals(home, run_dir, ids):
     props = {p["id"]: p for p in data if isinstance(p, dict) and isinstance(p.get("id"), str)} \
         if isinstance(data, list) else {}
     scope, lines, raw, texts, touched, done = edit_scope(home, run_dir), [], {}, {}, {}, {}
+    backups = functools.lru_cache(maxsize=None)(lambda: backup_texts(home))
     for pid in dict.fromkeys(ids):
         p = props.get(pid)
         if p is None:
@@ -2454,18 +2534,11 @@ def apply_proposals(home, run_dir, ids):
         if not edit_ok(p.get("edit")):
             lines.append(f"{pid}: skipped: {MANUAL_EDIT}")
             continue
-        real, mapped, why = edit_target(home, p["edit"], scope)
-        if not why:
-            if real not in texts:
-                raw[real], texts[real] = read_utf8(real)
-            new, why = edited(texts[real], p["edit"]) if texts[real] is not None else (None, NOT_TEXT)
-            find = p["edit"].get("find")
-            if not why and new == texts[real] and isinstance(find, str) and find not in new \
-                    and not backed_up_with(home, real, find):
-                why = "the find text occurs 0 times, not once"
+        real, mapped, new, why = judge(home, p["edit"], scope, raw, texts, backups)
         if why:
             lines.append(f"{pid}: refused: {why}")
             continue
+        find = p["edit"].get("find")
         verb = "already applied to" if new == texts[real] else "applied to"
         shown = []
         if verb == "applied to" and isinstance(find, str):
@@ -2685,15 +2758,31 @@ def propose_items(home, run_dir, items):
 FIX_CHECKS = {"RULE-BROKEN", "RULE-ADD", "MD-STALE", "PROMPT", "PROMPTGAP", "CFG-HOOKS"}
 
 
+def applied_ids(home, run_dir, props):
+    # The ids of the proposals whose edit the files hold now: judged from the files, so an undo or an
+    # edit made by hand needs no bookkeeping.
+    scope, raw, texts, out = edit_scope(home, run_dir), {}, {}, set()
+    backups = functools.lru_cache(maxsize=None)(lambda: backup_texts(home))
+    for p in props:
+        if edit_ok(p.get("edit")):
+            real, _, new, why = judge(home, p["edit"], scope, raw, texts, backups)
+            if not why and new == texts[real]:
+                out.add(p["id"])
+    return out
+
+
 def list_lines(home: str, run_dir: str) -> list[str]:
     # Every proposal of the run as a report: the fixes, then the token savings by the gain of 1
     # load, then the other advice; in a section an edit ranks before a manual one, then file order.
-    previews = preview_lines(home, run_dir, [])
+    # The ones already applied come last, outside the head line's count.
+    previews = preview_lines(home, run_dir)
     current = load_json(os.path.join(run_dir, "proposals.json"))
     props = [p for p in current if isinstance(p, dict) and isinstance(p.get("id"), str)]
     declined = load_declined(home)
-    hidden = sum(1 for p in props if decline_key(p) in declined)
-    props = [p for p in props if decline_key(p) not in declined]
+    shown = [p for p in props if not any(k in declined for k in decline_keys(p))]
+    in_place = applied_ids(home, run_dir, shown)
+    hidden, props = len(props) - len(shown), [p for p in shown if p["id"] not in in_place]
+    applied = [p for p in shown if p["id"] in in_place]
 
     def num(value, low):
         return value if isinstance(value, int) and not isinstance(value, bool) and value >= low else None
@@ -2705,6 +2794,8 @@ def list_lines(home: str, run_dir: str) -> list[str]:
                 ("Token savings, the largest gain per load first", lambda p: per_load(p) > 0),
                 ("Other advice", lambda p: True))
     head = f"{len(props)} proposals in this run."
+    if applied:
+        head += f" {len(applied)} already applied, listed last."
     if hidden:
         head += f" {hidden} declined earlier, hidden ({declined_path(home)})."
     lines, n, left = [head], 0, list(enumerate(props))
@@ -2721,10 +2812,13 @@ def list_lines(home: str, run_dir: str) -> list[str]:
             times = f" × {loads} loads" if gain and loads else ""
             lines.append(f"{n}. {p['id']}{gain}{times} · {p.get('title')} · {p.get('target')} · "
                          f"{previews[p['id']]}")
+    if applied:
+        lines.append(f"Already applied ({len(applied)}):")
+    lines += [f"{i}. {p['id']} · {p.get('title')} · {p.get('target')} · applied" for i, p in enumerate(applied, n + 1)]
     return lines
 
 
-def preview_lines(home: str, run_dir: str, ids: list[str]) -> dict[str, str]:
+def preview_lines(home: str, run_dir: str) -> dict[str, str]:
     if not is_run_dir(home, run_dir):
         raise ValueError(f"{run_dir} is not a scan run dir")
     current = load_json(os.path.join(run_dir, "proposals.json"))
@@ -2736,10 +2830,7 @@ def preview_lines(home: str, run_dir: str, ids: list[str]) -> dict[str, str]:
         return text if len(text) <= max_chars else text[:max_chars - 1] + "…"
 
     out = {}
-    for pid in ids or proposals:
-        if pid not in proposals:
-            out[pid] = "not in proposals.json"
-            continue
+    for pid in proposals:
         edit = proposals[pid].get("edit")
         if not edit_ok(edit):
             out[pid] = "manual edit"
@@ -2804,9 +2895,10 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="cmd", required=True)
     gate = sub.add_parser("gate", parents=[common], help="context-window usage of one session")
     gate.add_argument("--session", required=True)
-    for name in ("scan", "mine"):
-        daily = sub.add_parser(name, parents=[common])
-        daily.add_argument("--days", type=int, default=30)
+    scan_p = sub.add_parser("scan", parents=[common])
+    scan_p.add_argument("--days", type=int, default=30)
+    latest_p = sub.add_parser("latest", parents=[common], help="the newest scan run dir of this directory")
+    latest_p.add_argument("--max-age", type=int, required=True, metavar="SECONDS")
     apply_p = sub.add_parser("apply", parents=[common])
     apply_p.add_argument("--run", required=True, help="the scan run dir whose proposals were presented")
     apply_p.add_argument("ids", nargs="+")
@@ -2820,9 +2912,6 @@ def main(argv=None):
     decline_p = sub.add_parser("decline", parents=[common], help="hide proposals from later reports")
     decline_p.add_argument("run_dir")
     decline_p.add_argument("ids", nargs="+")
-    preview_p = sub.add_parser("preview", parents=[common], help="show the edits proposed for approval")
-    preview_p.add_argument("run_dir")
-    preview_p.add_argument("ids", nargs="*")
     prompt_p = sub.add_parser("prompt-proposals", parents=[common], help="prompt-audit findings as proposals")
     prompt_p.add_argument("run_dir")
     prompt_p.add_argument("findings")
@@ -2836,10 +2925,8 @@ def main(argv=None):
         out = gate_pct(args.home, args.session)
     elif args.cmd == "scan":
         out = scan(args.home, args.days)
-    elif args.cmd == "mine":
-        claude = claude_dir(args.home)
-        absent = [n for n in ("projects", "history.jsonl") if not os.path.exists(os.path.join(claude, n))]
-        out = {**mine(args.home, args.days, new_run_dir(args.home)), "absent": absent}
+    elif args.cmd == "latest":
+        out = {"run_dir": latest(args.home, args.max_age)}
     elif args.cmd == "apply":
         out = apply_proposals(args.home, args.run, args.ids) if is_run_dir(args.home, args.run) \
             else [f"rejected: {args.run} is not a scan run dir"]
@@ -2854,12 +2941,6 @@ def main(argv=None):
             print(f"collect: {exc}", file=sys.stderr)
             return 2
         return 0
-    elif args.cmd == "preview":
-        try:
-            out = preview_lines(args.home, args.run_dir, args.ids)
-        except ValueError as exc:
-            print(f"collect: {exc}", file=sys.stderr)
-            return 2
     elif args.cmd == "prompt-proposals":
         out, rc = prompt_proposals(args.home, args.run_dir, args.findings)
         if out is None:

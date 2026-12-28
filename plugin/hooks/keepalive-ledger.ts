@@ -16,7 +16,7 @@ export const UNIT = { write5m: 1.25, write1h: 2.0, output: 5.0 } as const
 export function readUnit(model: string | undefined): number {
   const name = (model ?? '').replace(/\[.*\]$/, '')
   if (name === 'fable' || /fable-5-[12]\b/.test(name)) return 0.025
-  if (name === 'opus' || name === 'sonnet' || /(opus|sonnet)-5-5\b/.test(name)) return 0.05
+  if (name === 'opus' || name === 'sonnet' || /(opus|sonnet)-5-[56]\b/.test(name)) return 0.05
   return 0.1
 }
 

@@ -1,20 +1,20 @@
-# The model-economics extract: every machines/*/sessions/*.json merged into one
-# point per served model + effort, per range (7, 30, 90 days, all, cut by a task's
+# The model-economics extract: machines/*/sessions/*.json, one copy per session
+# id, merged into one point per served model + effort, per range (7, 30, 90 days, all, cut by a task's
 # end time) and kind (all, main, subagent, claude -p): means and medians of cost (USD), model
 # time (s), output and input tokens (input + cache read + cache write), grade
 # counts, the display name and newest-first order, the upper-left Pareto frontier and the
 # quadrant corner per metric, and the spend totals. A main task is one graded span
 # of exchanges, without its subagents' cost (that shows as sub_spend); an
 # exchange in no span is undelivered once graded, else the ungraded tail.
-# Version: 7
-# Last Changed: 2026-12-14 UTC
+# Version: 8
+# Last Changed: 2026-12-24 UTC
 import collections
 import statistics
 import time
 from pathlib import Path
 
 from grade_io import GRADES
-from scan import _load, write_json
+from scan import _load, _spans, one_per_session, write_json
 from scores import aa_score, display_name, family, gen_order, served_effort
 from transcript import ts_parse, usage_cost
 
@@ -66,7 +66,7 @@ def _session_items(s: dict, sid: str) -> "tuple[list[dict], list[dict]]":
     tasks = [{"kind": "subagent", "model": a.get("model"), "effort": a.get("effort"), "cost": _cost(a),
               "time": _num(a.get("wall_ms")) / 1000, "tokens": _num(a.get("output")), "input": _input(a),
               "grade": a.get("grade"), "unfinished": a.get("finished") is False, "sub_spend": 0, "end": _epoch(a.get("end"))} for a in subs]
-    spans = [t for t in s.get("tasks") or [] if isinstance(t, dict) and type(t.get("first")) is int and type(t.get("last")) is int]
+    spans = _spans(s)
     # An exchange the grader read but put in no task is undelivered; read_to is missing in old data.
     graded_to = max(_num(s.get("graded_to")), _num(s.get("read_to", s.get("graded_to"))))
     by_span, others = collections.defaultdict(list), []
@@ -145,8 +145,8 @@ def _pick(items: list, kind: str, cut: "float | None") -> list:
 def build_extract(data: Path, now: float) -> dict:
     """The extract of every machine's session files under `data`, ranges counted back from `now` (epoch s)."""
     tasks, others = [], []
-    for path in sorted(data.glob("machines/*/sessions/*.json")):
-        t, o = _session_items(_load(path), str(path))
+    for path, session in one_per_session(data.glob("machines/*/sessions/*.json")):
+        t, o = _session_items(session, str(path))
         tasks += t
         others += o
     grade = _load(data / "state.json").get("grade")

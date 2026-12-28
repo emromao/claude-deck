@@ -1,14 +1,15 @@
 # The grade step of model economics: subagent tasks and non-interactive sessions
 # in batches (brief + report), idle main sessions one skeleton per call, each a
 # Messages API call to Haiku under one daily input-token cap for all machines.
+# The calls go to `base_url`, else ANTHROPIC_BASE_URL, else api.anthropic.com.
 # With a batch layer, a run sends all its calls as one Message Batches API batch
-# (half the token price) and a later run collects it; a create the endpoint at
-# ANTHROPIC_BASE_URL refuses falls back to direct calls in the same run. A create
+# (half the token price) and a later run collects it; a create the endpoint
+# refuses falls back to direct calls in the same run. A create
 # whose reply was lost is looked up in the list of recent batches first.
 # The key comes from the operator's key command and stays in memory: it is never
 # in an argv, a log line or an error text.
-# Version: 18
-# Last Changed: 2026-12-14 UTC
+# Version: 20
+# Last Changed: 2026-12-24 UTC
 import json
 import os
 import re
@@ -31,7 +32,9 @@ from grade_io import (
 from scan import _load, write_json
 from transcript import ts_parse
 
-CAP_TOKENS = 500_000
+CAP_TOKENS = 750_000  # deck/hooks/model-econ.ts shows it as GRADE_CAP: a test compares the two
+MAX_ATTEMPTS = 3  # a task that failed this often is given up; a session with new rows starts over
+STOP_AFTER = 3  # calls failed in a row: the endpoint is down or refuses, so the run ends
 IDLE_S = 6 * 3600
 MODEL = "claude-haiku-5-5"
 AGENT_TYPE = "model-econ-grader"  # the agent type a routing proxy can key on
@@ -184,14 +187,16 @@ def _labels(cid: str, desc) -> "list[str]":
 
 
 def run_grades(data: Path, host: str, now: float, state: dict, key_command: str, call=api_call,
-               parallel: int = PARALLEL, batches=None) -> dict:
+               parallel: int = PARALLEL, batches=None, base_url: str = "") -> dict:
     """Grade what waits in every machine's session files, this host's first, until the day's cap: counts, failed task ids and errors.
     Up to `parallel` calls are in flight; only the calls run in threads, every parse and file write stays in this thread.
     With a `batches` layer (batch_api), a batch in flight is collected or waited for, else the calls go out as one batch."""
     key = read_key(key_command)
     if key is None:
         return {"skipped": "no API key"}
-    base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+    base_url = base_url or os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+    if not base_url.startswith(("https://", "http://")):
+        return {"skipped": "the grader address is no http(s) URL"}
     day = time.strftime("%Y-%m-%d", time.gmtime(now))
     old = state.get("grade") if isinstance(state.get("grade"), dict) else {}
     if old.get("day") != day:
@@ -202,8 +207,12 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
     out = {"graded": 0, "failed": [], "ungraded": 0, "tokens_today": 0, "errors": []}
     reserved = [0]  # the input tokens of the calls in flight, at 4 characters per token
 
+    attempts = state["attempts"] = state["attempts"] if isinstance(state.get("attempts"), dict) else {}  # label -> failed attempts
+    fails = {}  # error text -> the labels that failed with it
+    streak, up, unsure = [], [False], []  # the errors of the last calls in a row, one call was answered, labels to count if so
+
     def capped():
-        return spend["tokens"] + reserved[0] >= CAP_TOKENS
+        return len(streak) >= STOP_AFTER or spend["tokens"] + reserved[0] >= CAP_TOKENS
 
     def scrub(why):
         # Each line of the key on its own: http.client names a bad header value by its repr.
@@ -211,10 +220,32 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
             why = why.replace(part, "<key>")
         return why
 
-    def fail(labels, why):
+    def answered():
+        up[0] = True
+        if len(streak) < STOP_AFTER:  # a late answer does not undo a stop
+            streak.clear()
+
+    def fail(labels, why, tried=False):
+        """`tried`: the endpoint answered and the task is at fault, so it counts toward MAX_ATTEMPTS."""
         out["failed"] += labels
         out["ungraded"] += len(labels)
-        out["errors"].append(f"{', '.join(labels)}: {scrub(why)}")
+        fails.setdefault(scrub(why), []).extend(labels)
+        if tried:
+            strike(labels)
+
+    def strike(labels):
+        for label in labels:
+            attempts[label] = attempts.get(label, 0) + 1
+
+    def given_up(label, path, s):
+        """Whether a session failed MAX_ATTEMPTS times: marked read up to its last row, so only new rows bring it back."""
+        if attempts.get(label, 0) < MAX_ATTEMPTS:
+            return False
+        s["graded_ts"] = s.get("last_ts")
+        write_json(path, s)
+        del attempts[label]
+        write_json(data / "state.json", state)
+        return True
 
     def batch_apply(batch):
         """The apply of one subagent batch's reply; an entry with no session (graded since the submit) is skipped."""
@@ -224,8 +255,10 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
             try:
                 grades = parse_batch(_json_values(text), len(batch))
             except ValueError as e:
-                fail(labels, f"bad reply: {e}")
+                fail(labels, f"bad reply: {e}", tried=True)
                 return
+            for label in labels:
+                attempts.pop(label, None)
             for (_, _, s, agent, _, end), (g, reason) in zip(batch, grades):
                 if s is None:
                     continue
@@ -256,8 +289,9 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
             try:
                 spans = parse_main(_unfence(text), from_n, last_n)
             except ValueError as e:
-                fail([sid], f"bad reply: {e}")
+                fail([sid], f"bad reply: {e}", tried=True)
                 return
+            attempts.pop(sid, None)
             s["tasks"] = (s.get("tasks") or []) + spans
             # read_to: the last exchange this run read, so one it placed in no task counts undelivered.
             s.update(graded_to=max([t["last"] for t in spans], default=from_n - 1), read_to=last_n, graded_ts=ts)
@@ -293,6 +327,11 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
 
     def finish():
         out["tokens_today"] = spend["tokens"]
+        # One line per error, the most common last: the Models tab shows the last line.
+        out["errors"] += [f"{len(labels)} failed, first {labels[0]}: {why}"
+                          for why, labels in sorted(fails.items(), key=lambda kv: len(kv[1]))]
+        if len(streak) >= STOP_AFTER:
+            out["errors"].append(f"stopped after {STOP_AFTER} failed calls in a row: {streak[-1]}")
         return out
 
     def collect(held):
@@ -336,13 +375,14 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
         for cid, desc in items.items():
             result = found.get(cid) or {"type": "missing"}
             if result.get("type") != "succeeded":
-                fail(_labels(cid, desc), f"batch result {result.get('type')}")
+                fail(_labels(cid, desc), f"batch result {result.get('type')}",
+                     tried="invalid_request_error" in json.dumps(result.get("error")))
                 continue
             try:
                 text, tokens = _reply_text(result.get("message"))
             except Stopped as e:
                 spend["tokens"] += e.tokens
-                fail(_labels(cid, desc), f"batch result: {e}")
+                fail(_labels(cid, desc), f"batch result: {e}", tried=True)
                 continue
             except TypeError as e:
                 fail(_labels(cid, desc), f"batch result: {e}")
@@ -383,6 +423,8 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
         batch = []
 
         def add(label, path, s, agent, transcript):
+            if not transcript.exists():
+                return []  # deleted: nothing to grade it from
             if capped():
                 out["ungraded"] += 1
                 return []
@@ -391,11 +433,14 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
             except OSError as e:
                 fail([label], f"{type(e).__name__}: {e}")
                 return []
+            entry = (label, path, s, agent, text, None if agent is not None else (s["exchanges"][-1]["n"], s.get("last_ts")))
+            if attempts.get(label):
+                return batch_job([entry])  # alone, so one bad task does not use up the attempts of its batch
             full = []
             if batch and (len(batch) >= BATCH_TASKS or len(_batch_prompt([b[4] for b in batch] + [text])) / 4 >= BATCH_TOKENS):
                 full = batch_job(batch[:])
                 batch.clear()
-            batch.append((label, path, s, agent, text, None if agent is not None else (s["exchanges"][-1]["n"], s.get("last_ts"))))
+            batch.append(entry)
             return full
 
         for path in _session_paths(data, host):
@@ -406,15 +451,15 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
             sid, transcript = s.get("session") or path.stem, Path(s["path"])
             new_rows = s.get("last_ts") != s.get("graded_ts")
             for agent in s.get("subagents") or []:
-                if agent.get("grade") is None:
-                    aid = agent.get("agent_id")
+                aid = agent.get("agent_id")
+                if agent.get("grade") is None and attempts.get(f"{sid}/{aid}", 0) < MAX_ATTEMPTS:
                     yield from add(f"{sid}/{aid}", path, s, agent, transcript.with_suffix("") / "subagents" / f"agent-{aid}.jsonl")
             if s.get("interactive") is False:
-                if new_rows:
+                if new_rows and not given_up(sid, path, s):
                     yield from add(sid, path, s, None, transcript)
                 continue
             from_n, last_n = s.get("graded_to", -1) + 1, exchanges[-1]["n"]
-            if not new_rows or last_n < from_n or not _idle(s, now):
+            if not new_rows or last_n < from_n or not _idle(s, now) or not transcript.exists() or given_up(sid, path, s):
                 continue
             if capped():
                 out["ungraded"] += 1
@@ -463,6 +508,7 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
             return finish()
         # The direct path from the start: the jobs are built again, so the counts are not taken twice.
         out.update(graded=0, failed=[], ungraded=0, errors=[])
+        fails.clear()
         reserved[0] = 0
 
     work, pending = jobs(), {}
@@ -486,11 +532,24 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
                 reserved[0] -= size
                 try:
                     text, tokens = f.result()
+                except Stopped as e:
+                    spend["tokens"] += e.tokens  # the reply was billed
+                    answered()
+                    fail(labels, f"{type(e).__name__}: {e}", tried=True)
+                    write_json(data / "state.json", state)
+                    continue
                 except Exception as e:  # noqa: BLE001 - a call error leaves its tasks ungraded, not the job dead
-                    spend["tokens"] += getattr(e, "tokens", 0)  # a Stopped reply was billed
+                    # A 4xx is a refusal, any other URLError a request that never left: neither is billed. A
+                    # timeout, a 5xx or a cut reply can be, so its prompt counts toward the cap.
+                    unbilled = e.code < 500 if isinstance(e, urllib.error.HTTPError) else isinstance(e, urllib.error.URLError)
+                    spend["tokens"] += 0 if unbilled else size
+                    streak.append(scrub(f"{type(e).__name__}: {e}"))
+                    unsure.extend(labels)
                     fail(labels, f"{type(e).__name__}: {e}")
+                    write_json(data / "state.json", state)
                     continue
                 spend["tokens"] += tokens
+                answered()
                 write_json(data / "state.json", state)
                 apply(text)
             fill()
@@ -510,6 +569,11 @@ def run_grades(data: Path, host: str, now: float, state: dict, key_command: str,
         for future in pending:
             future.cancel()
         pool.shutdown(wait=False)
+    # A failed call counts against its tasks only when another call got an answer: an outage gives up no task.
+    # shortcut: 3 tasks at the head that always fail stop each run; put failed tasks last if the tab shows that.
+    if up[0]:
+        strike(unsure)
+    write_json(data / "state.json", state)
     if fallback:
         out["batch"] = fallback
     return finish()

@@ -184,7 +184,8 @@ async function checkoutToast($: EngineInterface, cwd: string): Promise<void> {
     stdin: JSON.stringify({ session_id: id, cwd }),
     timeoutMs: 15000,
   })
-  if (run.stdout.trim() === 'secondary') $.ui.toast(SECOND_SESSION, { timeoutMs: TOAST_MS })
+  const [role, holder] = run.stdout.trim().split('\n')
+  if (role === 'secondary') $.ui.toast(holder ? `${SECOND_SESSION}. First: ${holder}` : SECOND_SESSION, { timeoutMs: TOAST_MS })
 }
 
 /** At session start, after the config's load, never awaited before the start goes on: the switched-On checks. */

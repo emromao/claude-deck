@@ -29,6 +29,9 @@ HOW    A big mismatch asks Switch, Keep or Cancel: 2 model tiers apart
        Switch sends this prompt on the new pair, through Pin model & effort.
        With the pin Off, only Keep and Cancel: switch by hand.
        A resumed session gets no check. A failed check sends the prompt as typed.
+       Subagents get no check, nor does a session an agent opened in a Herdr
+       terminal (a child terminal, one started with its task, or one whose
+       first prompt came through hc send).
 
 COST   1 Haiku call per session, about $0.0003.
 
@@ -67,14 +70,14 @@ WHAT   Deck holds a peer message to this session while its cache is cold.
 WHY    A peer message starts a full turn.
        With a cold cache, that turn re-caches the whole context.
 
-HOW    Deck saves the message to a file and shows the path in a toast.
-       If the message names its sender, deck replies that the message waits.
-       A message that deck cannot save goes through.
+HOW    Deck saves the message to a file and shows a toast.
+       The session's next prompt, from you or a machine, takes it to Claude.
+       If the message names its sender, deck replies that it is delivered
+       with that prompt. A message that deck cannot save goes through.
 
-GAIN   No re-cache until you return to the session.
+GAIN   No re-cache until the session's next prompt.
 
-COST   Claude does not see the message.
-       You read the file yourself.
+COST   Claude sees the message only with that prompt.
 
 SEE    Guard from tokens · Cold peer msg out
 
@@ -191,11 +194,14 @@ HOW    The default is 10%. The range is 0 to 100; 0 turns the holdout off.
 SEE    Quiet commands
 
 ## economy.spendSoft
-WHAT   The turn spend, in USD, at which deck asks "Turn spend $X: continue?".
+WHAT   The turn spend, in USD, at which deck asks
+       "Turn spend $X since your last prompt, subagents included: continue?".
 
 WHY    A runaway turn can spend a lot before you look.
 
 HOW    The spend counts from your last prompt: main and its subagents.
+       A prompt from a machine or another agent does not restart the count,
+       except the first prompt of a session.
        Deck asks at the next tool call, in the main session; parallel
        calls share 1 question. Continue raises the bar by its own amount.
        No answer before the waiting agent's cache expires: the turn goes
@@ -215,6 +221,7 @@ HOW    The same question as Spend soft bar. Continue raises this bar by its
        own amount. No answer before the waiting agent's cache expires
        (5m cache: 4 min; 1h cache: 55 min), or Stop: deck refuses the call
        and every later tool call of the turn, until your next prompt.
+       A prompt from a machine or another agent does not end the stop.
        0 turns this bar off.
 
 SEE    Spend soft bar

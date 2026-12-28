@@ -5,14 +5,16 @@
 // its own level (the agents tab, the Agent call, its definition), else on its parent's pin. Only this
 // session's own /effort, /model or /fast, typed or run by deck, moves main's pin. deck answers /effort
 // itself, so no level reaches settings.json; the model a switch saved there is put back, so neither
-// other sessions nor new ones see it. Main's
+// other sessions nor new ones see it. The engine's own move to a fallback model (a refusal, a failed
+// request) pauses a loop's model pin, its effort still pinned (fallbackStep, autoSwitched). Main's
 // pin is kept per session in <cache dir>/claude-deck/pin/<session>.json (cacheHome), so a resumed
-// session gets it back; the temp sweep drops the old ones (temp-sweep.ts).
+// session gets it back, with a pick no request took yet, so a plugin reload (a fresh process) keeps
+// both; the temp sweep drops the old ones (temp-sweep.ts).
 import { atom, read } from 'claude-code'
 import type { AgentSpawnInput, EngineInterface, On, PromptOrigin, TurnStepInput } from 'claude-code'
 
 import type { DeckAgentFile } from './agents'
-import { MODEL_IDS } from './claude'
+import { MODEL_IDS, modelEffortOf, withPrevious } from './claude'
 import { cacheHome, DEFAULT_CONFIG, EFFORT_CHOICES, fileId } from './config'
 import { logAction } from './economy'
 import { logError } from './health-log'
@@ -38,32 +40,45 @@ export type Spawned = { model: boolean; effort: boolean | undefined; parent: str
 const pins = new Map<string, Pin>()
 // Each loop's engine pair at its last step: a change the pin overrides is a drift, logged once.
 const seen = new Map<string, Pin>()
+// The loops whose model pin is paused: the engine fell back, so its model goes out.
+const paused = new Map<string, true>()
+// Each loop's last request: its turn, the model sent, and the one that answered (undefined: no response arrived).
+const asked = new Map<string, { turnId: string; sent: string; answered?: string }>()
+// The model that answered main's last request, pin On or Off.
+let answered: string | undefined
 // The spawns not yet at their first request, by agent id.
 const spawned = new Map<string, Spawned>()
 // The Agent calls under way whose effort the call or the agents tab set, by tool_use_id.
 const callEffort = new Map<string, boolean>()
-// The session main's pin file belongs to.
 let pinWrite: Promise<void> = Promise.resolve()
+// The session main's pin file belongs to.
 let session: string | undefined
+let syncing: Promise<void> = Promise.resolve()
+type OwnPick = { effort?: string; model?: string }
 // This session's own picks not yet in main's pin, as the command or the switch named them; never
 // read from settings.json. An effort of `auto` drops the pin's level: the engine's default goes out.
-let pick: { effort?: string; model?: string } = {}
+let pick: OwnPick = {}
 // A /model or /fast of another plugin under way: its model switch is no pick.
 let otherCommand = false
 // What a model switch of this session may write to `model`: the settings object before it (read under
-// the lock), when it was read (ms), and the switch's requested and resolved model (null request: the key removed). The key
-// goes back once, only while it holds that value; RESTORE_MS after the read the restore is off.
-let restore: { before: Record<string, unknown>; at: number; model?: string | null; resolved?: string } | undefined
+// the lock), when it was read (ms), and the switch's requested and resolved model (null request: the key removed), or
+// `own`, this session's model, for a picker pick of it, which names no request. The key goes back once, only while it holds that value; RESTORE_MS after the read the restore is off.
+let restore: { before: Record<string, unknown>; at: number; model?: string | null; resolved?: string; own?: string } | undefined
 const RESTORE_MS = 60_000
 // ultrathink typed: 'next' until main's next turn, then that turn's id.
 let ultra: string | undefined
 
 /** Forgets every pin and pending command (a test's fresh process). */
 export function resetPin(): void {
-  for (const one of [pins, seen, spawned, callEffort]) one.clear()
+  for (const one of [pins, seen, paused, asked, spawned, callEffort]) one.clear()
   pick = {}
   otherCommand = false
-  session = restore = ultra = undefined
+  session = restore = ultra = answered = undefined
+}
+
+/** The model that answered main's last request; undefined before one. */
+export function mainAnswered(): string | undefined {
+  return answered
 }
 
 /** A model's family (a key of MODEL_IDS) from its alias, claude- name (claude-haiku), id, or any of them with a 1M tail; undefined for another. */
@@ -72,13 +87,15 @@ export function familyOf(model: string): string | undefined {
   return Object.keys(MODEL_IDS).find(name => base === name || base === `claude-${name}` || base.includes(`-${name}-`))
 }
 
-/** Whether two model names (alias or id, a `[1m]` tail aside) name the same model. */
+/** Whether two model names (a `[1m]` tail aside) name the same model: an alias is its table id or the one before it, by engine version; two full ids only when equal. */
 export function sameModel(a: string, b: string): boolean {
-  const id = (model: string) => {
+  const ids = (model: string) => {
     const base = model.replace(/\[.*\]$/, '')
-    return MODEL_IDS[base] ?? base
+    const id = MODEL_IDS[base]
+    return id === undefined ? [base] : withPrevious(id)
   }
-  return id(a) === id(b)
+  const names = ids(b)
+  return ids(a).some(id => names.includes(id))
 }
 
 /** Main's start pin: deck's Model row, else the engine's model; the model's family Effort row, else the Effort row, else the engine's effort. */
@@ -170,16 +187,60 @@ function parsePin(text: string | undefined): Pin | undefined {
   return { model: raw.model, effort }
 }
 
-/** Saves main's pin for this session (temp file and rename); detached, so no request waits on the disk. */
-function savePin($: EngineInterface, pin: Pin): void {
+/** The pick a pin file's text holds: a non-empty model, an effort level or `auto`; empty for none. */
+function parsePick(text: string | undefined): OwnPick {
+  const raw = parseObject(text ?? '')?.pick as Record<string, unknown> | null | undefined
+  const effort = raw?.effort === AUTO ? AUTO : levelOf(raw?.effort)
+  return {
+    ...(typeof raw?.model === 'string' && raw.model !== '' ? { model: raw.model } : {}),
+    ...(effort === undefined ? {} : { effort }),
+  }
+}
+
+/** Saves main's pin (none before its first request) and the pending pick for this session (temp file and rename); detached, so no request waits on the disk. */
+function savePin($: EngineInterface, pin: Pin | undefined): void {
   const id = session
   if (id === undefined) return
+  const text = `${JSON.stringify({ ...pin, ...(pick.model === undefined && pick.effort === undefined ? {} : { pick }) })}\n`
   pinWrite = pinWrite.then(async () => {
     const dir = await pinDir($)
     if (dir === undefined) return
     await ensureDir($, dir)
-    await writeWhole($, `${dir}/${fileId(id)}.json`, `${JSON.stringify(pin)}\n`)
+    await writeWhole($, `${dir}/${fileId(id)}.json`, text)
   }).catch((err: unknown) => logError($, `deck: the pin file: ${err}`))
+}
+
+/** Saves a new pick before the command returns: a plugin reload before the next request would drop it. */
+async function savePick($: EngineInterface): Promise<void> {
+  await syncSession($).catch((err: unknown) => logError($, `deck: the pin file: ${err}`))
+  savePin($, pins.get('main'))
+  await pinWrite
+}
+
+/** Ends main's pause: a pick of the user's, or another session. */
+function unpauseMain(): void {
+  paused.delete('main')
+  asked.delete('main')
+}
+
+/** Pauses a loop's model pin at the engine's fallback to `model`: one toast for main, one log row for a subagent. */
+function pause($: EngineInterface, key: string, model: string): void {
+  if (paused.has(key)) return
+  setAgent(paused, key, true)
+  if (key === 'main') $.ui.toast(`Model pin paused: Claude Code fell back to ${model}. Pick a model to pin again.`)
+  else void logAction($, { agent: key, feature: 'pinModelEffort', tool: 'fallback', before_chars: 0, after_chars: 0 })
+}
+
+/**
+ * Whether the engine moved this loop to a fallback model since its last request: the model that
+ * answered in place of the one sent (a refusal), or another one in the same turn after a request with
+ * no response (an API error). A settings.json write from another session looks like neither.
+ */
+function fallbackStep(key: string, e: TurnStepInput, last: Pin | undefined): boolean {
+  const request = asked.get(key)
+  if (last === undefined || request === undefined || sameModel(last.model, e.model)) return false
+  if (request.answered === undefined) return request.turnId === e.turnId
+  return !sameModel(request.answered, request.sent) && sameModel(request.answered, e.model)
 }
 
 function setMain($: EngineInterface, pin: Pin): Pin {
@@ -190,12 +251,19 @@ function setMain($: EngineInterface, pin: Pin): Pin {
 
 /**
  * A new session id (a start, a resume, a /clear): its saved pin is main's (saved again, so the temp
- * sweep counts its age from this use), else main's pin so far is saved under it.
+ * sweep counts its age from this use), else main's pin so far is saved under it. A saved pick is
+ * pending again, under any pick made since. One at a time: a step waits for a command's read.
  */
-async function syncSession($: EngineInterface): Promise<void> {
+function syncSession($: EngineInterface): Promise<void> {
+  syncing = syncing.catch(() => undefined).then(() => syncNow($))
+  return syncing
+}
+
+async function syncNow($: EngineInterface): Promise<void> {
   const id = await $.session.id()
   if (id === session) return
   session = id
+  unpauseMain()
   const dir = await pinDir($)
   const path = dir === undefined ? undefined : `${dir}/${fileId(id)}.json`
   // A failed read (the file swept since the check, a permission error) leaves the session unsynced: the next step reads again.
@@ -206,9 +274,12 @@ async function syncSession($: EngineInterface): Promise<void> {
         return undefined
       })
     : undefined
-  const saved = parsePin(text)
-  const main = saved ?? pins.get('main')
-  if (main !== undefined) setMain($, main)
+  // The read failed, or a resume ended this session during it.
+  if (session !== id) return
+  pick = { ...parsePick(text), ...pick }
+  const main = parsePin(text) ?? pins.get('main')
+  if (main !== undefined) pins.set('main', main)
+  if (main !== undefined || pick.model !== undefined || pick.effort !== undefined) savePin($, main)
 }
 
 /** Notes a typed prompt: `ultrathink` in it leaves main's next turn its engine effort. */
@@ -260,7 +331,16 @@ export function modelSwitched(e: { source: string; requested_model: string | nul
   if (restore !== undefined && (e.source === 'command' || e.source === 'picker' || e.source === 'sdk')) restore = { ...restore, model: e.requested_model, resolved: e.to_model }
   if ((e.source !== 'command' && e.source !== 'picker') || otherCommand) return false
   pick = { ...pick, model: e.requested_model ?? e.to_model }
+  unpauseMain()
   return true
+}
+
+/** An engine switch of main (PostModelSwitch, source auto) to another model than the pin's is a fallback: the pin pauses, and the status line names no pinned model. */
+export async function autoSwitched($: EngineInterface, toModel: string): Promise<void> {
+  const pinned = pick.model ?? pins.get('main')?.model
+  if (pinned === undefined || sameModel(pinned, toModel)) return
+  pause($, 'main', toModel)
+  await setFacts($, { pinModel: '' })
 }
 
 /** After this session's own switch: the status facts name the new model and its level at once, not at the next request; the hint is redrawn. */
@@ -285,7 +365,7 @@ export async function restoreCheck($: EngineInterface): Promise<void> {
   }
   if (want.model === undefined) return
   const requested = want.model === null ? undefined : want.model
-  await inFileLock($, async () => {
+  await inFileLock($, async mine => {
     const { path, text } = await readSettings($)
     const now = text === undefined ? undefined : parseObject(text)
     if (now === undefined || text === undefined) return
@@ -296,24 +376,40 @@ export async function restoreCheck($: EngineInterface): Promise<void> {
     // Only a bare known alias can be written in either engine spelling for this switch.
     const aliasWrite = requested !== undefined && Object.hasOwn(MODEL_IDS, requested)
       && (change.now === `claude-${requested}[1m]` || change.now === want.resolved)
-    if (change.now !== requested && !aliasWrite) return
+    const ownWrite = want.own !== undefined && typeof change.now === 'string' && sameModel(change.now, want.own)
+    if (want.own === undefined ? change.now !== requested && !aliasWrite : !ownWrite) return
     const merged = restoredText(text, [change])
-    if (merged !== undefined) await writeWhole($, path, merged)
+    if (merged !== undefined) await writeWhole($, path, merged, mine)
   })
 }
 
-/** When a /model or /fast returns: its write goes back (restoreCheck); one that switched nothing (a dismissed picker) disarms the restore. */
-export async function commandDone($: EngineInterface): Promise<void> {
+/**
+ * When a /model or /fast returns: its write goes back (restoreCheck). A /model that names the model in
+ * use raises no switch, yet the engine has written it by now: `args` (the picker: this session's own
+ * model) says what to put back. Any other run without a switch (a dismissed picker) disarms the restore.
+ */
+export async function commandDone($: EngineInterface, e: { command: string; args: string }): Promise<void> {
   otherCommand = false
-  if (restore !== undefined && restore.model === undefined) restore = undefined
-  await restoreCheck($)
+  const armed = restore
+  if (armed === undefined || armed.model !== undefined) return restoreCheck($)
+  if (e.command === 'model') {
+    const asked = e.args.trim()
+    // shortcut: the picker's Default row picked again stays removed from the file; put it back when the engine names the picker's pick.
+    const own = pick.model ?? pins.get('main')?.model ?? answered
+    const at = await $.clock.now()
+    if (asked !== '') restore = { ...armed, at, model: asked === 'default' ? null : asked }
+    else if (own !== undefined) restore = { ...armed, at, model: own, own }
+    await restoreCheck($)
+  }
+  restore = undefined
 }
 
 /** Main's pin after this session's own picks: the switched model (a new one takes its family's row), then the named level (`auto`: none). */
 async function adopted($: EngineInterface, e: Pin, pin: Pin): Promise<Pin> {
   let { model, effort } = pin
-  if (pick.model !== undefined && !sameModel(pick.model, model)) {
-    effort = mainStart(e, { ...(await deckLevels($)), model: pick.model }).effort
+  if (pick.model !== undefined) {
+    if (!sameModel(pick.model, model)) effort = mainStart(e, { ...(await deckLevels($)), model: pick.model }).effort
+    // Taken also when it is the same: an alias picked over the previous id moves to the id the engine resolves.
     model = pick.model
   }
   if (pick.effort !== undefined) effort = pick.effort === AUTO ? undefined : (pick.effort as Effort)
@@ -351,12 +447,13 @@ export function pinOutputText(text: string): string {
  * command's row reads them, and the hint is redrawn.
  */
 async function setEffort($: EngineInterface, level: string): Promise<void> {
+  // After a plugin reload main's pin is only in its file until this read.
+  await syncSession($).catch((err: unknown) => logError($, `deck: the pin file: ${err}`))
   const main = pins.get('main')
-  if (main === undefined) {
-    pick = { ...pick, effort: level }
-  } else {
-    setMain($, { ...main, effort: level === AUTO ? undefined : (level as Effort) })
-  }
+  // A pick too until main's next request: a /model beside it would give the level of the new model's row.
+  pick = { ...pick, effort: level }
+  if (main === undefined) await savePick($)
+  else setMain($, { ...main, effort: level === AUTO ? undefined : (level as Effort) })
   await setFacts($, { pinEffort: level === AUTO ? '' : level }).catch((err: unknown) => logError($, `deck: the pin's status facts: ${err}`))
   $.ui.invalidate('ui.render')
 }
@@ -391,6 +488,8 @@ export async function answerEffort($: EngineInterface, e: { args: string; origin
  */
 export async function adviseSwitch($: EngineInterface, pair: { model: string; effort: string }): Promise<void> {
   pick = { model: pair.model, effort: pair.effort }
+  unpauseMain()
+  await savePick($)
   await setFacts($, { pinModel: pair.model, pinEffort: pair.effort }).catch((err: unknown) => logError($, `deck: the pin's status facts: ${err}`))
   $.ui.invalidate('ui.render')
 }
@@ -407,9 +506,8 @@ export async function currentPair($: EngineInterface, engineModel: string): Prom
   if (typeof pinned.effort === 'string') return { model: pinned.model, effort: pinned.effort }
   const settings = parseObject((await readSettings($)).text ?? '')
   const family = familyOf(pinned.model)
-  const id = (family === undefined ? undefined : MODEL_IDS[family]) ?? pinned.model.replace(/\[.*\]$/, '')
-  const per = settings?.modelSettings
-  const level = typeof per === 'object' && per !== null ? levelOf((per as Record<string, { effortLevel?: unknown } | undefined>)[id]?.effortLevel) : undefined
+  // A full id's own level first, then its family's.
+  const level = levelOf(modelEffortOf(settings, pinned.model.replace(/\[.*\]$/, '')) ?? (family === undefined ? undefined : modelEffortOf(settings, MODEL_IDS[family] ?? '')))
   return level === undefined ? { model: pinned.model } : { model: pinned.model, effort: level }
 }
 
@@ -434,7 +532,8 @@ export function agentSpawned(e: Pick<AgentSpawnInput, 'fork' | 'workflow' | 'mod
  * One model request's pair, at once: the loop's pin, set at its first request (mainStart; subStart
  * from its spawn, an effort no source named kept only when it differs from the parent's engine
  * effort now, as a definition's does), main's moved by this session's own command since its last
- * step; an ultrathink turn keeps the engine's effort. The settings restore runs detached.
+ * step; an ultrathink turn keeps the engine's effort; a paused model pin (pause) keeps the engine's
+ * model until it is the pinned one again. The settings restore runs detached.
  */
 export async function stepPin($: EngineInterface, e: TurnStepInput): Promise<Pin> {
   const key = e.agentId ?? 'main'
@@ -446,8 +545,12 @@ export async function stepPin($: EngineInterface, e: TurnStepInput): Promise<Pin
     pin = pins.get('main') ?? setMain($, mainStart(engine, await deckLevels($)))
     // A late write of a model switch goes back, off the request path.
     if (restore !== undefined) void restoreCheck($).catch((err: unknown) => logError($, `deck: the pin's settings restore: ${err}`))
-    if (pick.effort !== undefined || pick.model !== undefined) pin = setMain($, await adopted($, engine, pin))
-    pick = {}
+    if (pick.effort !== undefined || pick.model !== undefined) {
+      const taken = await adopted($, engine, pin)
+      // Emptied first: setMain saves the pick still pending.
+      pick = {}
+      pin = setMain($, taken)
+    }
     if (ultra === 'next') ultra = e.turnId
   } else if (pin === undefined) {
     // No spawn seen (a forked skill): the parent's pin, as rule V wants for a skill's own levels.
@@ -456,9 +559,12 @@ export async function stepPin($: EngineInterface, e: TurnStepInput): Promise<Pin
     const effort = spawn.effort ?? e.effort !== seen.get(spawn.parent)?.effort
     setAgent(pins, key, (pin = subStart(engine, { model: spawn.model, effort }, pins.get(spawn.parent))))
   }
-  const out = { model: sameModel(pin.model, e.model) ? e.model : pin.model, effort: key === 'main' && ultra === e.turnId ? e.effort : (pin.effort ?? e.effort) }
+  if (sameModel(pin.model, e.model)) paused.delete(key)
+  else if (fallbackStep(key, e, last)) pause($, key, e.model)
+  const free = paused.has(key)
+  const out = { model: free || sameModel(pin.model, e.model) ? e.model : pin.model, effort: key === 'main' && ultra === e.turnId ? e.effort : (pin.effort ?? e.effort) }
   setAgent(seen, key, engine)
-  const moved = last !== undefined && (last.model !== e.model || last.effort !== e.effort)
+  const moved = last !== undefined && ((!free && last.model !== e.model) || last.effort !== e.effort)
   if (moved && (out.model !== e.model || out.effort !== e.effort)) void logAction($, { agent: key, feature: 'pinModelEffort', tool: 'turn.step', before_chars: 0, after_chars: 0 })
   if (key === 'main') {
     const facts = { pinModel: out.model === e.model ? '' : out.model, pinEffort: typeof pin.effort === 'string' ? pin.effort : '' }
@@ -491,7 +597,23 @@ export function registerPin(on: On): void {
       logError($, `deck: the model and effort pin: ${err}`)
       return undefined
     })
-    return yield* next(out === undefined ? e : { ...e, ...out })
+    const key = e.agentId ?? 'main'
+    // Noted before it is sent: a request that throws had no response.
+    if (out !== undefined) setAgent(asked, key, { turnId: e.turnId, sent: out.model })
+    const response = yield* next(out === undefined ? e : { ...e, ...out })
+    if (response.stopReason !== null) {
+      const model = response.usage?.model ?? (out ?? e).model
+      if (key === 'main') answered = model
+      if (out !== undefined) setAgent(asked, key, { turnId: e.turnId, sent: out.model, answered: model })
+    }
+    return response
+  })
+  // A resume goes on in another conversation: this one's pin and pending pick are not its own (a /clear carries both).
+  on('session.end', { reason: 'resume' }, async (_$, e, next) => {
+    for (const one of [pins, seen, paused, asked]) one.delete('main')
+    pick = {}
+    session = undefined
+    return next(e)
   })
   // /effort is answered here, never by the engine: no settings.json write, so nothing to put back.
   on('command.run', { command: 'effort' }, async ($, e, next) => {
@@ -520,7 +642,7 @@ export function registerPin(on: On): void {
       try {
         return await next(e)
       } finally {
-        if (pinned) await commandDone($).catch((err: unknown) => logError($, `deck: the pin after /${command}: ${err}`))
+        if (pinned) await commandDone($, e).catch((err: unknown) => logError($, `deck: the pin after /${command}: ${err}`))
       }
     })
   }
@@ -539,7 +661,11 @@ export function registerPin(on: On): void {
   })
   on('classic.PostModelSwitch', async ($, e, next) => {
     if (await pinOn($)) {
-      if (modelSwitched(e)) await switchFacts($, e.to_model).catch((err: unknown) => logError($, `deck: the pin's status facts: ${err}`))
+      if (modelSwitched(e)) {
+        await savePick($)
+        await switchFacts($, e.to_model).catch((err: unknown) => logError($, `deck: the pin's status facts: ${err}`))
+      }
+      if (e.source === 'auto') await autoSwitched($, e.to_model).catch((err: unknown) => logError($, `deck: the pin's status facts: ${err}`))
       await restoreCheck($).catch((err: unknown) => logError($, `deck: the pin after a model switch: ${err}`))
     }
     return next(e)

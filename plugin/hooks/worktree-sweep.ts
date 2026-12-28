@@ -12,7 +12,7 @@ const DAY_MS = 86_400_000
 /**
  * When either cleanup row allows work, finds the repo of the session's cwd and, unless the stamp file
  * says it was swept in the last 24 h, starts the sweep detached: it removes the worktrees the rows'
- * ages allow (worktree/worktree_clean.py, which fails open and logs every removal). A failure only logs
+ * ages allow (worktree/worktree_clean.py, which fails open and logs every removal and why an idle worktree stays). A failure only logs
  * (register's catch): session start never waits for it, and no git fetch and no push runs.
  */
 const DETACH = 'if command -v setsid >/dev/null 2>&1; then setsid -f "$@" </dev/null >/dev/null 2>&1; else nohup "$@" </dev/null >/dev/null 2>&1 & fi'

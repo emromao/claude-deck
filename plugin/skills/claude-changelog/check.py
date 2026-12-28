@@ -1,5 +1,5 @@
-# Version: 3
-# Last Changed: 2026-12-09 UTC
+# Version: 4
+# Last Changed: 2026-12-21 UTC
 # Runs the changelog check's fixed checks on the installed Claude Code, or on the binary of --claude (load, engine, health,
 # errors, types diff, tsc, pytest) and prints 1 JSON object; exit 0 when it could run, 2 on a bad
 # argument. Stdlib only; no check uses the network.
@@ -77,21 +77,18 @@ def main(argv: list[str] | None = None) -> int:
     out: dict = {"installed": args.installed, "claude": claude}
     no_target = None if args.no_target is None else result("skip", f"target not on disk: {args.no_target}")
     out["plugin_test"] = no_target or checks_load.plugin_test_check(claude, args.repo)
-    frame_hold = checks_load.frame_hold_on(os.path.join(deck_dir, "config.json"))
     if args.claude:
-        wrapper = os.path.join(args.repo, "deck", "bin", "claude")
-        out["engine"] = checks_load.target_engine_check(wrapper, claude, frame_hold)
+        out["engine"] = out["health"] = out["errors"] = result("skip", "not installed yet")
     else:
+        frame_hold = checks_load.frame_hold_on(os.path.join(deck_dir, "config.json"))
         out["engine"] = checks_load.engine_check(
-            os.environ.get("CLAUDE_DECK_FRAMEHOLD"), frame_hold, os.path.join(home, ".cache", "claude-deck", "engine"))
-    if args.claude:
-        out["health"] = out["errors"] = result("skip", "not installed yet")
-    elif claude is None:
-        out["health"] = out["errors"] = result("skip", "no real claude")
-    else:
-        since_s = os.path.getmtime(claude)
-        out["health"] = checks_load.health_check(os.path.join(deck_dir, "health", "health.json"), since_s)
-        out["errors"] = checks_load.errors_check(os.path.join(deck_dir, "health", "errors.jsonl"), since_s)
+            os.environ.get("CLAUDE_DECK_FRAMEHOLD"), os.environ.get("CLAUDE_DECK_HOLD"), frame_hold)
+        if claude is None:
+            out["health"] = out["errors"] = result("skip", "no real claude")
+        else:
+            since_s = os.path.getmtime(claude)
+            out["health"] = checks_load.health_check(os.path.join(deck_dir, "health", "health.json"), since_s)
+            out["errors"] = checks_load.errors_check(os.path.join(deck_dir, "health", "errors.jsonl"), since_s)
     if no_target:
         out["types"] = out["tsc"] = no_target
     else:

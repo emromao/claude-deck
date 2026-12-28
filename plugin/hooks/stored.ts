@@ -12,9 +12,8 @@ import { claudeCurrent } from './claude'
 import { claudeDir, isObject } from './config'
 import { logError } from './health-log'
 import { DECK_LIST } from './list'
-import { withFileLock, writeWhole } from './run'
+import { ownStat, withFileLock, writeWhole } from './run'
 import { inSettingsQueue, parseObject, readSettings, settingsPath } from './settings-file'
-import { gatedOff } from './version-gate'
 
 /** One row's stored value: what it holds (absent: unset), the pid that stored it, when (epoch ms). */
 export type StoredRecord = { value?: unknown; by: number; at: number }
@@ -24,13 +23,14 @@ export type AdoptMemo = { pending: Map<string, { at: number; old: unknown }>; to
 
 // Two of the watch's 2 s ticks (applied.ts TICK_MS): another process's record this young may be a
 // press whose settings write has not landed yet, so a difference waits.
-// An older Claude Code than 2.1.318 turns adoption off (version-gate.ts).
 // shortcut: a /config row relies on Claude Code 2.1.318 seeing another process's ~/.claude.json write
 // within DEFER_MS (1 s poll); with CLAUDE_CODE_CONFIG_WATCH_EVENTS on Linux a missed event waits for its
 // 60 s safety poll (once per process: it then polls), so that press is adopted back and costs one wrong
 // toast per process and value, no setting written; re-check DEFER_MS if that variable is ever set here.
 const DEFER_MS = 4000
 const TOAST_MS = 8000
+// More changes than this found in one tick (the first tick after a long gap) toast as one line.
+const TOASTS_MAX = 2
 // /config rows whose value is this session's state, not a setting (Claude Code 2.1.318: the session's
 // model, its thinking toggle, `verbose` and `recap` from its own state): never adopted.
 const SESSION_ROWS: readonly string[] = ['model', 'thinking', 'verbose', 'recap']
@@ -108,26 +108,28 @@ async function readRecords($: EngineInterface, path: string): Promise<StoredMap 
 /**
  * Merges `changes` (undefined drops a record) into the stored file as it is now and writes it whole;
  * the records it read, or undefined (nothing written) when the file is no JSON object or `keep` refuses them.
- * Under the file's lock, so another process's write cannot land between the read and the write.
+ * Under the file's lock, so another process's write cannot land between the read and the write;
+ * with `busy`, a lock another process holds writes nothing (undefined) in place of the wait.
  */
-async function putRecords($: EngineInterface, path: string, changes: Record<string, StoredRecord | undefined>, keep: (now: StoredMap) => boolean = () => true): Promise<StoredMap | undefined> {
-  return withFileLock($, `${path}.lock.d`, async () => {
+async function putRecords($: EngineInterface, path: string, changes: Record<string, StoredRecord | undefined>, keep: (now: StoredMap) => boolean = () => true, busy?: () => undefined): Promise<StoredMap | undefined> {
+  const step = async (mine: () => Promise<void>): Promise<StoredMap | undefined> => {
     const now = await readRecords($, path)
     if (now === undefined || !keep(now)) return undefined
     // JSON drops a key whose value is undefined: the record goes.
-    await writeWhole($, path, `${JSON.stringify({ ...now, ...changes }, null, 2)}\n`)
+    await writeWhole($, path, `${JSON.stringify({ ...now, ...changes }, null, 2)}\n`, mine)
     return now
-  })
+  }
+  return withFileLock($, `${path}.lock.d`, step, busy)
 }
 
-// shortcut: the pid from /proc/self/stat (Linux, as applied.ts); elsewhere nothing is stored or adopted.
+// shortcut: the pid from the own stat line (ownStat: Linux, as applied.ts); elsewhere nothing is stored or adopted.
 let pid: number | undefined
 export async function ownPid($: EngineInterface): Promise<number | undefined> {
-  pid ??= await $.fs.read('/proc/self/stat').then(
-    text => Number(text.split(' ')[0]),
-    () => undefined,
-  )
-  return pid !== undefined && Number.isInteger(pid) && pid > 0 ? pid : undefined
+  if (pid !== undefined) return pid
+  // Only a good read is kept: after a failed one the next call reads again.
+  const read = Number((await ownStat($)).split(' ')[0])
+  if (Number.isInteger(read) && read > 0) pid = read
+  return pid
 }
 
 // The held rows' record (DeckSetting.hold): its value is the settings object of the held keys that
@@ -163,12 +165,12 @@ export async function storeHeld($: EngineInterface, path: readonly string[], val
   const by = (await ownPid($)) ?? 0
   const file = await storedPath($)
   await inSettingsQueue(() =>
-    withFileLock($, `${file}.lock.d`, async () => {
+    withFileLock($, `${file}.lock.d`, async mine => {
       const now = await readRecords($, file)
       if (now === undefined) throw new Error(`${file} is no JSON object: the held value is not stored`)
       const old = now[HELD]?.value
       const held = withPath(isObject(old) ? old : {}, path, value)
-      await writeWhole($, file, `${JSON.stringify({ ...now, [HELD]: { value: held, by, at: Date.now() } }, null, 2)}\n`)
+      await writeWhole($, file, `${JSON.stringify({ ...now, [HELD]: { value: held, by, at: Date.now() } }, null, 2)}\n`, mine)
     }),
   )
 }
@@ -216,7 +218,7 @@ export async function storeValue($: EngineInterface, key: string, value: unknown
  * reads it every 2 s and the chat's reply rows read it per drawing, so neither does a fresh disk
  * read while the file stands. undefined when the file is missing, cannot be read or is no JSON object.
  */
-export async function liveSettings($: EngineInterface): Promise<Record<string, unknown> | undefined> {
+async function liveSettings($: EngineInterface): Promise<Record<string, unknown> | undefined> {
   const file = await settingsPath($)
   const stat = await $.fs.stat(file).catch(() => undefined)
   if (stat === undefined) return undefined
@@ -239,7 +241,7 @@ export async function liveSettings($: EngineInterface): Promise<Record<string, u
 export async function adoptTick($: EngineInterface): Promise<boolean> {
   return inSettingsQueue(async () => {
     const self = await ownPid($)
-    if (pressing > 0 || self === undefined || gatedOff('adopt')) return false
+    if (pressing > 0 || self === undefined) return false
     const settings = await liveSettings($)
     if (settings === undefined) return false
     const rows = await $.config.list()
@@ -253,8 +255,12 @@ export async function adoptTick($: EngineInterface): Promise<boolean> {
       if (entry.applies !== 'config' || row !== undefined) live.set(entry.key, claudeCurrent(entry, row, settings))
     }
     const { store, toasts } = adoptStep(OWNED, live, stored, self, Date.now(), memo)
-    for (const text of toasts) $.ui.toast(text, { timeoutMs: TOAST_MS })
+    const lines = toasts.length > TOASTS_MAX ? [`${toasts.length} values changed outside deck are stored`] : toasts
+    for (const text of lines) $.ui.toast(text, { timeoutMs: TOAST_MS })
     if (Object.keys(store).length === 0) return false
-    return (await putRecords($, path, store)) !== undefined
+    // Every session sees an outside change in the same 2 s: one stores it, the others skip (a queue of
+    // them outlasts the lock's 6 s wait) and find it stored at their next tick, or try again.
+    const unchanged = (now: StoredMap): boolean => Object.keys(store).every(key => now[key]?.at === stored[key]?.at)
+    return (await putRecords($, path, store, unchanged, () => undefined)) !== undefined
   })
 }

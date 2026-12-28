@@ -1,5 +1,5 @@
 // The health and economy reports as a human reads them: a short digest of the report's data (the
-// checks, versions, error and hook-exit counts; the economy report's to-do list, per-day costs, top
+// checks, versions, error and hook-exit counts, state folders; the economy report's to-do list, per-day costs, top
 // sessions, feature savings, keepalive modes, cache rebuilds, start-context charts, settings and accuracy figures), never a JSON
 // block, in tables that also align as plain text, the other keys named as in the JSON file; the parse of
 // a written report (its title, summary lines and, in a file written before the .json sibling, its fenced
@@ -15,6 +15,8 @@ const TOP_SESSIONS = 5
 const TOP_NAMES = 5
 /** Below this many clean pairs the economy report uses its fallback ratio (RATIO_MIN_PAIRS in economy-report.py). */
 const RATIO_MIN_PAIRS = 50
+/** The run time from which when-on.sh logs a passing hook (its SLOW_MS). */
+const SLOW_HOOK_MS = 1000
 
 type Scalar = string | number | boolean | null
 type Data = Record<string, unknown>
@@ -80,6 +82,20 @@ function checkLines(checks: unknown): string[] {
     const head = `- ${MARKS[text(check.status)] ?? '·'} ${text(check.id)} — ${text(check.fact)}`
     return check.status === 'problem' ? [head, `  - cause: ${text(check.cause)}`, `  - fix: ${text(check.fix)}`] : [head]
   })
+}
+
+/** The state folders (reports.ts stateOf), the biggest first. */
+function stateLines(value: unknown): string[] {
+  const list = rows(value).sort((a, b) => num(b.size) - num(a.size))
+  const size = (n: number): string => `${short(n)}B`
+  return [
+    ...table(
+      ['folder', 'owner', 'size', 'files', 'age limit (days)', 'sweep', 'would go'],
+      list.map(one => [text(one.folder), text(one.owner), measured(one.size, size), measured(one.files, count), text(one.days), text(one.sweep), measured(one.expired, count)]),
+      [2, 3, 6],
+    ),
+    ...under(list.some(one => num(one.expired) > 0) ? ['report rows delete nothing: "would go" counts the files over the age.'] : []),
+  ]
 }
 
 function topSessions(value: unknown): string[] {
@@ -248,8 +264,18 @@ const SECTIONS: readonly Section[] = [
   {
     head: 'Hook exits (last 200 log lines)',
     keys: ['hookExits'],
-    lines: data => [`- ${rows(data.hookExits).length} exits`, counts(rows(data.hookExits).filter(one => one.exit !== 0).map(one => text(one.hook)), 'non-zero')],
+    lines: data => {
+      const exits = rows(data.hookExits)
+      const slow = exits.filter(one => num(one.ms) >= SLOW_HOOK_MS)
+      return [
+        `- ${exits.length} exits`,
+        counts(exits.filter(one => one.exit !== 0).map(one => text(one.hook)), 'non-zero'),
+        ...(slow.length === 0 ? [] : [`${counts(slow.map(one => text(one.hook)), 'took 1 s or more')}; the longest ${(Math.max(...slow.map(one => num(one.ms))) / 1000).toFixed(1)} s`]),
+      ]
+    },
   },
+  { head: 'Unread commands (last 200 log lines)', keys: ['unreadCommands'], lines: data => [counts(rows(data.unreadCommands).map(one => text(one.reason)), 'unread')] },
+  { head: 'State folders', keys: ['state'], lines: data => stateLines(data.state) },
   { head: 'To do', keys: ['features'], when: Array.isArray, lines: data => toDo(data.features) },
   { head: 'Checks', keys: ['success_checks'], lines: data => (Array.isArray(data.success_checks) ? data.success_checks.map(one => `- ${text(one)}`) : []) },
   {
@@ -270,15 +296,16 @@ const SECTIONS: readonly Section[] = [
 /** The keys the economy summary lines already show. */
 const IN_SUMMARY: readonly string[] = ['savings', 'tokens_total', 'savings_tokens']
 /** The keys the Window line shows. */
-const WINDOW_KEYS: readonly string[] = ['days', 'generated', 'tz', 'usd_basis']
+const WINDOW_KEYS: readonly string[] = ['days', 'generated', 'tz', 'usd_basis', 'elapsed_s']
 
-/** `Window: 7 days to 2026-11-13 14:31 UTC (local -03). USD at API list price.`; undefined with no `generated`. */
+/** `Window: 7 days to 2026-11-13 14:31 UTC (local -03). USD at API list price. Built in 121 s.`; undefined with no `generated`. */
 function windowLine(data: Data): string | undefined {
   if (typeof data.generated !== 'string') return undefined
   const local = typeof data.tz === 'string' ? ` (local ${data.tz})` : ''
   const basis = typeof data.usd_basis === 'string' ? ` USD at ${data.usd_basis}.` : ''
+  const took = isNumber(data.elapsed_s) ? ` Built in ${Math.round(data.elapsed_s)} s.` : ''
   // economy-report.py writes `generated` in UTC.
-  return `Window: ${num(data.days)} days to ${data.generated.slice(0, 16).replace('T', ' ')} UTC${local}.${basis}`
+  return `Window: ${num(data.days)} days to ${data.generated.slice(0, 16).replace('T', ' ')} UTC${local}.${basis}${took}`
 }
 
 /** A report as markdown: `# title`, the summary as a list, the Window line, one `## heading` per

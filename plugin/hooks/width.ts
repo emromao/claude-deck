@@ -19,13 +19,8 @@ export function isPlain(text: string): boolean {
 }
 
 /** One grapheme's columns: 0, 1 or 2. */
-export function graphemeWidth(grapheme: string): number {
+function graphemeWidth(grapheme: string): number {
   return ZERO.test(grapheme) ? 0 : WIDE.test(grapheme) ? 2 : 1
-}
-
-/** The graphemes of `text`, read lazily: a loop that stops early segments no further. */
-export function graphemes(text: string) {
-  return segmenter.segment(text)
 }
 
 /** `text` with each tab as the spaces to the next tab stop, counted from its line's start. */

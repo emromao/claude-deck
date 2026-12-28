@@ -21,8 +21,8 @@ is logged to events.jsonl there for the economy report.
 Fails open: an unreadable payload or any error prints nothing and exits 0. Runs only while
 the matching panel control is enabled (when-on.sh). Standard library only.
 """
-# Version: 2
-# Last Changed: 2026-11-28 UTC
+# Version: 3
+# Last Changed: 2026-12-24 UTC
 from __future__ import annotations
 
 import ipaddress
@@ -68,12 +68,10 @@ def settings(deck: str) -> dict:
 
 
 def search_prefix(deck: str) -> str:
-    config = settings(deck)
-    value = config.get("hooks.searchFirst")
+    value = settings(deck).get("hooks.searchFirst")
     if isinstance(value, str) and value and value != "built-in":
         return "mcp__" + re.sub(r"[^A-Za-z0-9_-]", "_", value) + "__"
-    legacy = config.get("search.tools") if value is True else None
-    return legacy if isinstance(legacy, str) else ""
+    return ""
 
 
 def marker(deck: str, sid: str, name: str) -> str:

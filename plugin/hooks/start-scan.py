@@ -5,7 +5,8 @@ Reads the top-level <claude dir>/projects/*/*.jsonl transcripts (subagent files 
 session is not in the cache yet, up to the first assistant usage of each, and appends 1 row per
 session (start_context.py holds the row shape). A session with no usage yet stays out of the cache,
 so the next run retries it; after 1 day without usage it gets a final "no-usage" row.
-First it stores the plugin counts of the workspace for the next start's banner (plugin_counts).
+First it stores the plugin counts of the workspace for the next start's banner (plugin_counts),
+unless the stored ones are still good (counts_fresh).
 
 A resumed session appends to its own file, so its first usage is still the original start and the
 sid skip counts it once. Takes the scan lock without waiting: a second scanner exits at once.
@@ -35,6 +36,7 @@ SMALL = 5000  # a start under this is a broken transcript
 PENDING_S = 86400  # a file without usage this young may still get one
 CHECKPOINT = 200  # rows per cache write during a long first scan
 COUNT_TIMEOUT_S = 60  # the headless /reload-plugins takes about 4 s
+COUNT_FRESH_S = 12 * 3600  # seconds: younger stored counts are not made again
 
 _workspace = functools.lru_cache(maxsize=None)(sc.workspace_of)  # 1 git call per cwd in 1 run
 
@@ -178,6 +180,21 @@ def plugin_counts(cwd: str) -> str | None:
     return " · ".join(parts)
 
 
+def counts_fresh(ws: str, now: float) -> bool:
+    """True when the stored counts of `ws` are under COUNT_FRESH_S old and no plugin setting changed since."""
+    entry = sc.read_plugins().get(ws)
+    ts = entry.get("ts") if isinstance(entry, dict) else None
+    if not isinstance(ts, (int, float)) or not 0 <= now - ts < COUNT_FRESH_S:
+        return False
+    for path in (sc.claude_dir() / "settings.json", sc.claude_dir() / "plugins" / "installed_plugins.json"):
+        try:
+            if path.stat().st_mtime > ts:
+                return False
+        except FileNotFoundError:
+            continue
+    return True
+
+
 def main() -> int:
     try:
         payload = json.loads(sys.stdin.read() or "{}")
@@ -186,9 +203,10 @@ def main() -> int:
         cwd = payload.get("cwd") if isinstance(payload, dict) else None
         cwd = cwd if isinstance(cwd, str) and os.path.isdir(cwd) else os.getcwd()
         try:
-            line = plugin_counts(cwd)
+            ws = sc.workspace_of(cwd)
+            line = None if counts_fresh(ws, time.time()) else plugin_counts(cwd)
             if line:
-                sc.save_plugins(sc.workspace_of(cwd), line, time.time())
+                sc.save_plugins(ws, line, time.time())
         except Exception as err:  # noqa: BLE001 - a failed count leaves the old entry; the scan goes on
             print(f"start-scan: plugin counts: {err!r}", file=sys.stderr)
         scan(sc.claude_dir() / "projects", time.time())

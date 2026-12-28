@@ -1,7 +1,7 @@
-# Version: 5
-# Last Changed: 2026-12-09 UTC
+# Version: 6
+# Last Changed: 2026-12-21 UTC
 # Load checks for the changelog check: deck loads on the installed Claude Code (plugin test in a
-# scratch config dir), the launch wrapper's engine state (on a target: its patch build), and the health and errors files written
+# scratch config dir), the launch wrapper's Frame hold state (the key filter's output hold), and the health and errors files written
 # since the installed binary. Stdlib only; each check returns {"status", "detail", ...lists}.
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ TEST_LIMIT_MS = 5000
 LATE = re.compile(r"\[([\d.]+)ms\]\s*$")
 MARK = b"# claude-deck launch wrapper"
 # frameHoldCheck (deck/hooks/health-checks.ts) gives these states info, so they are a skip here.
-ENGINE_INFO = ("", "off", "stock: another launch builds the engine")
+ENGINE_INFO = ("", "off")
 
 
 def is_late(line: str) -> bool:
@@ -82,38 +82,16 @@ def frame_hold_on(config_file: str) -> bool:
     return isinstance(values, dict) and values.get("layout.frameHold") is True
 
 
-def engine_check(state: str | None, frame_hold: bool, cache_dir: str) -> dict:
-    failed = sorted(path.name for path in pathlib.Path(cache_dir).glob("*.failed"))
+def engine_check(state: str | None, hold: str | None, frame_hold: bool) -> dict:
+    """The launch wrapper's CLAUDE_DECK_FRAMEHOLD and CLAUDE_DECK_HOLD for this session: with Frame hold On, the output hold started."""
     state = state or ""
     if not frame_hold:
-        return result("skip", "Frame hold Off", failed=failed)
-    if state == "stream":
-        return result("pass", "the frame hold and the streaming reply are patched", failed=failed)
-    if state in ENGINE_INFO:
-        return result("skip", f"engine state {state!r}: no patched engine to judge", failed=failed)
-    return result("fail", f"engine state {state!r}", failed=failed)
-
-
-def target_engine_check(wrapper: str, claude: str, frame_hold: bool, timeout_s: int = 600) -> dict:
-    """Builds the launch wrapper's patched copy of the target claude in a temp dir: the patch fits, or why not."""
-    if not frame_hold:
         return result("skip", "Frame hold Off")
-    if not os.path.isfile(wrapper):
-        return result("skip", f"no launch wrapper at {wrapper}")
-    # The wrapper's functions without its last line, the launch itself.
-    script = r'source <(grep -v "^main \"\$@\"$" "$1") && build_copy "$2" "$3/copy"'
-    with tempfile.TemporaryDirectory(prefix="deck-engine-") as scratch:
-        code, out = run(["bash", "-c", script, "bash", wrapper, claude, scratch], timeout_s)
-        if code is None:
-            return result("fail", f"the patch build ran past {timeout_s} s")
-        if code != 0:
-            lines = out.strip().splitlines()
-            return result("fail", f"the frame-hold patch does not fit: {lines[-1] if lines else f'exit {code}'}")
-        try:
-            state = pathlib.Path(scratch, "copy", "state").read_text(encoding="utf-8").split("\n")
-        except OSError as err:
-            return result("fail", f"no state file: {err}")
-    return result("pass", "the patch fits: " + ", ".join(line for line in state if line))
+    if state in ENGINE_INFO:
+        return result("skip", f"engine state {state!r}: no output hold to judge")
+    if hold == "1":
+        return result("pass", "the output hold stops the blink")
+    return result("fail", f"engine state {state!r} without the output hold")
 
 
 def health_check(health_file: str, since_s: float) -> dict:

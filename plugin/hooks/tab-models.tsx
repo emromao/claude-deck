@@ -1,11 +1,11 @@
-// The models tab: the job, the page server and the publish copy (model-econ.ts) and the last run, then the model
+// The models tab: the job, the page server and the page's artifact (model-econ.ts) and the last run, then the model
 // economics chart (model-econ-chart.ts) from the job's extract, its legend and key, then the tab's setting rows.
 import type { EngineInterface } from 'claude-code'
 
 import { cut, fit, labelWidth, NOTE_MAX } from './grid'
 import { logError } from './health-log'
 import { DECK_LIST } from './list'
-import { ARTIFACT_COMMAND, jobStatus, keyCommandOf, openHtml, publishCopy, readExtract, serveLines, startJob, statusText } from './model-econ'
+import { ARTIFACT_COMMAND, jobStatus, keyCommandOf, openHtml, readExtract, serveLines, startJob, statusText } from './model-econ'
 import type { Extract } from './model-econ'
 import { brailleChart, columnMajor, FAMILY_COLORS, PARETO_COLOR, QUADRANT_COLOR, tickText } from './model-econ-chart'
 import type { ChartMetric } from './model-econ-chart'
@@ -30,7 +30,7 @@ const MODELS_CHOICES: Readonly<Record<'metric' | 'range' | 'kind', readonly stri
   range: ['7d', '30d', '90d', 'all'],
   kind: ['all', 'main', 'subagent', 'claude -p'],
 }
-export const ARTIFACT_ASK = 'Publish to claude.ai? The copy has no grade reasons.'
+export const ARTIFACT_ASK = 'Publish to claude.ai? The page holds no text from sessions.'
 // The legend under the chart, the page's: the quadrant, the Pareto line and one colour per family.
 const MODELS_LEGEND: readonly { text: string; color: string }[] = [
   { text: '⠒⠒ Most attractive quadrant', color: QUADRANT_COLOR },
@@ -91,17 +91,17 @@ export function drawModels($: EngineInterface, kit: Kit): void {
       $.ui.toast(`deck: the page server: ${lines.join('  ')}`)
       show(lines)
     }, failed('the page server'))
-  // Publishing sends the page to claude.ai: the first press asks, the Confirm writes the copy and runs the skill.
+  // Publishing sends the page to claude.ai: the first press asks, the Confirm runs the skill.
   const artifact = (): void => {
     modelsConfirm = !modelsConfirm
     bump($, 'panel')
-    if (!modelsConfirm) void publishCopy($).then(() => runSkill($, PANE.id, ARTIFACT_COMMAND), failed('the publish copy'))
+    if (!modelsConfirm) void runSkill($, PANE.id, ARTIFACT_COMMAND)
   }
   body.push(heading('head-models-actions', 'Actions'))
   body.push(gridRow('models-row-refresh', 'Refresh', width, action('models-refresh', 'Run', width, refresh), "the job now, past this hour's stamp"))
   body.push(gridRow('models-row-html', 'HTML file', width, action('models-html', 'Open', width, html), 'model-econ.html; opened with a display'))
   body.push(gridRow('models-row-server', 'HTTP server', width, action('models-server', 'Start', width, server), `on ${bind}; stops after 30 min idle`))
-  body.push(gridRow('models-row-artifact', 'Artifact', width, action('models-artifact', modelsConfirm ? 'Confirm' : 'Publish', width, artifact), 'publishes a copy to claude.ai'))
+  body.push(gridRow('models-row-artifact', 'Artifact', width, action('models-artifact', modelsConfirm ? 'Confirm' : 'Publish', width, artifact), 'publishes the page to claude.ai'))
   if (modelsConfirm)
     body.push(
       <Text key="models-confirm" color="yellow" wrap="truncate-end">

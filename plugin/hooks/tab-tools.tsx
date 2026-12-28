@@ -15,7 +15,7 @@ import { bump } from './redraw'
 import { runVisible } from './run-visible'
 import { economyReport, healthReport, lastReport, reportState, runReport } from './reports'
 import type { LastReport, ReportKind, ReportState } from './reports'
-import { decideSuggestion, HEAD_MAX, hint as suggestionHint, readSuggestions, readUnused, rowLabel } from './script-suggest'
+import { decideSuggestion, HEAD_MAX, hint as suggestionHint, readScanError, readSuggestions, readUnused, rowLabel } from './script-suggest'
 import type { Suggestion, Unused } from './script-suggest'
 import { AUDIT_COMMAND, CHANGELOG_COMMAND, changelogRun, installedVersion, lastAudit, lastChangelog, lastDiscussed, lastScan, runHint, fillPrompt, scanRun, SCOUT_COMMAND, STYLE_REPORT_COMMAND } from './tools-tab'
 import type { LastChangelog, LastScan, RunCell } from './tools-tab'
@@ -37,11 +37,12 @@ let lastReports: Record<ReportKind, LastReport | null> | undefined
 let lastReportsReading = false
 
 // The tools tab's Script suggestions rows: suggestions.json's items as read when the tab was last
-// chosen (null: no scan yet; undefined: not read yet) and its unused made scripts from the same read,
+// chosen (null: no scan yet; undefined: not read yet) and its unused made scripts from the same read, the last failed scan's error line,
 // whether that read is on the way, whether a Make or Reject press runs (a second press does nothing
 // until it ends), and the last press's failure for the section's red row, gone after a good one.
 let scriptSuggestions: Suggestion[] | null | undefined
 let unusedScripts: Unused[] = []
+let scanError = ''
 let suggestionsReading = false
 let suggesting = false
 let suggestProblem = ''
@@ -111,8 +112,9 @@ export function pressRemove($: EngineInterface, id: string, before: () => void =
   return press().catch((err: unknown) => logError($, `deck: Remove script: ${err}`))
 }
 
-/** A report row's control (Run, or running while a press runs) and hint: the last press's error, else the newest report's time and short result, else where it writes. */
+/** A report row's control (Run, or running while a press runs) and hint: the running press's start time, else the last press's error, else the newest report's time and short result, else where it writes. */
 export function reportCells(kind: ReportKind, state: ReportState, last?: RunCell | null): { shown: string; hint: string } {
+  if (state.since !== undefined) return { shown: 'running', hint: `since ${new Date(state.since).toTimeString().slice(0, 5)}` }
   return { shown: state.running ? 'running' : 'Run', hint: state.error ?? runHint(last, `writes ~/claude-deck-reports/${kind}-….md`) }
 }
 
@@ -231,16 +233,17 @@ export function drawTools($: EngineInterface, kit: Kit): void {
   body.push(spacer('gap-tools-suggest'), heading('head-tools-suggest', 'Script suggestions'))
   if (scriptSuggestions === undefined && !suggestionsReading) {
     suggestionsReading = true
-    void Promise.all([readSuggestions($), readUnused($)])
+    void Promise.all([readSuggestions($), readUnused($), readScanError($)])
       .then(
-        ([items, unused]) => ((scriptSuggestions = items), (unusedScripts = unused)),
-        () => ((scriptSuggestions = null), (unusedScripts = [])),
+        ([items, unused, failed]) => ((scriptSuggestions = items), (unusedScripts = unused), (scanError = failed)),
+        () => ((scriptSuggestions = null), (unusedScripts = []), (scanError = '')),
       )
       .finally(() => {
         suggestionsReading = false
         bump($, 'panel')
       })
   }
+  if (scanError !== '') body.push(problemRow('tools-suggest-scan-error', `Last scan failed: ${scanError}`))
   if (suggestProblem !== '') body.push(problemRow('tools-suggest-problem', suggestProblem))
   if (scriptSuggestions === undefined || scriptSuggestions === null || scriptSuggestions.length === 0) {
     body.push(<Text key="tools-suggest-none">{scriptSuggestions === undefined ? '…' : scriptSuggestions === null ? 'No scan yet' : 'None'}</Text>)

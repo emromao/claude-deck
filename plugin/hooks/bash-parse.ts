@@ -1,9 +1,9 @@
 // Reads a Bash command into the plain commands the shell would run, so a guard
 // can match `rm -r` however it is spelled: in a chain, behind sudo, su or env,
 // inside $( ) or find -exec, run through ssh, docker, podman or kubectl exec, or in a
-// script fed to bash -c, eval, a heredoc or a pipe from a literal echo or printf. The parser is
+// script fed to bash -c, eval, trap, a heredoc or a pipe from a literal echo, printf or cat <<E. The parser is
 // unbash, vendored under ./vendor/unbash (see ../THIRD-PARTY.md). A parse error
-// at any level gives undefined: the caller then lets the command run.
+// at any level gives undefined: the caller then lets the command run, and the guard logs it.
 import { forEachChild, parse } from './vendor/unbash/parser.js'
 import type { Command, CommandArgument, CommandNode, SyntaxNode, Word, WordPart } from './vendor/unbash/parser.js'
 
@@ -13,15 +13,16 @@ import type { Command, CommandArgument, CommandNode, SyntaxNode, Word, WordPart 
  * each of its words as typed, the name word first. `exec` (find only, when it has one): the name of each command its -exec,
  * -execdir, -ok or -okdir runs, wrappers peeled. `xargs`: xargs runs it, directly or through a wrapper, shell or find -exec
  * under xargs, so its input adds to the args. `findExec`: a find -exec (or its kin) runs it directly, so a `{}` arg is a path find gives.
+ * `trap`: a trap's script runs it, at a signal.
  */
-export type Cmd = { name: string; args: (string | undefined)[]; text?: string; raw?: string[]; exec?: string[]; xargs?: true; remote?: true; findExec?: true }
+export type Cmd = { name: string; args: (string | undefined)[]; text?: string; raw?: string[]; exec?: string[]; xargs?: true; remote?: true; findExec?: true; trap?: true }
 
 // dash: a bare `-` is an option (env's `-` means -i), not the command.
 type Wrapper = { short: string; long: string[]; operands?: number; assigns?: boolean; dash?: boolean }
 
 // Option letters and long options that take the next word as their value.
 const WRAPPERS: Record<string, Wrapper> = {
-  sudo: { short: 'ugpCDhrtTUR', long: ['--user', '--group', '--prompt', '--close-from', '--chdir', '--host', '--role', '--type', '--command-timeout', '--other-user', '--chroot'] },
+  sudo: { short: 'ugpCDhrtTUR', long: ['--user', '--group', '--prompt', '--close-from', '--chdir', '--host', '--role', '--type', '--command-timeout', '--other-user', '--chroot'], assigns: true },
   doas: { short: 'uC', long: [] },
   run0: { short: 'ugD', long: ['--user', '--group', '--chdir', '--nice', '--setenv', '--unit', '--property', '--description', '--slice', '--machine', '--background'] },
   env: { short: 'uCS', long: ['--unset', '--chdir', '--split-string'], assigns: true, dash: true },
@@ -38,6 +39,9 @@ const WRAPPERS: Record<string, Wrapper> = {
   ionice: { short: 'cnpPu', long: ['--class', '--classdata', '--pid', '--pgid', '--uid'] },
   pkexec: { short: '', long: ['--user'] },
   busybox: { short: '', long: [] },
+  // c: `flock <file> -c <script>` runs a script (SCRIPT_OPTIONS), no command word follows.
+  flock: { short: 'wEc', long: ['--timeout', '--wait', '--conflict-exit-code', '--command'], operands: 1 },
+  'systemd-run': { short: 'HMupE', long: ['--host', '--machine', '--unit', '--property', '--description', '--slice', '--expand-environment', '--service-type', '--uid', '--gid', '--nice', '--working-directory', '--root-directory', '--setenv', '--json', '--job-mode', '--background', '--path-property', '--socket-property', '--on-active', '--on-boot', '--on-startup', '--on-unit-active', '--on-unit-inactive', '--on-calendar', '--timer-property'] },
   runuser: { short: 'ugGcsw', long: ['--user', '--group', '--supp-group', '--command', '--session-command', '--shell', '--whitelist-environment'] },
 }
 
@@ -63,11 +67,12 @@ function execAt(name: string, words: (string | undefined)[], at: number): number
   return dash > 0 && words.slice(at + 1, dash).includes('exec') ? dash + 1 : undefined
 }
 
-// Options whose value is a command line the program runs: env -S, and su's -c, which su also passes on to the
+// Options whose value is a command line the program runs: env -S, flock's -c, and su's -c, which su also passes on to the
 // user's shell after the user. `short` matches the option letter in a cluster of flags (-iS, -lc).
 const SU_C = /^-[flmpP]*c/
 const SCRIPT_OPTIONS: Record<string, { short: RegExp; long: string[] }> = {
   env: { short: /^-[^-S]*S/, long: ['--split-string'] },
+  flock: { short: /^-c$/, long: ['--command'] },
   su: { short: SU_C, long: ['--command', '--session-command'] },
   runuser: { short: SU_C, long: ['--command', '--session-command'] },
 }
@@ -141,13 +146,24 @@ function skipOptions(words: (string | undefined)[], from: number, w: Wrapper): n
   return i
 }
 
+/** The text a heredoc or a herestring on the command's own stdin holds; undefined for none or an unread one. */
+function hereText(node: Command): string | undefined {
+  for (const r of node.redirects) {
+    if (r.type === 'HereDoc') return r.body.text
+    if (r.type === 'HereString' && r.target) return literal(r.target) ?? doubleQuoted(r.target)
+  }
+  return undefined
+}
+
 /**
- * The text a literal `echo` or `printf` writes, `\n` read as a newline (a printf format, echo -e): echo's
+ * The text a `cat` with no file hands on from its heredoc or herestring, or a literal `echo` or `printf`
+ * writes, `\n` read as a newline (a printf format, echo -e): echo's
  * words joined by spaces, printf's format and arguments each on its own line (the format repeats per
  * argument); undefined for another command or a word that holds an expansion.
  */
 function echoed(node: CommandNode): string | undefined {
   const name = node.type === 'Command' && node.name ? literal(node.name, true) : undefined
+  if (node.type === 'Command' && name === 'cat' && node.args.every(a => argument(a) === '-')) return hereText(node)
   if (node.type !== 'Command' || (name !== 'echo' && name !== 'printf')) return undefined
   const args = node.args.map(argument)
   if (!args.every(a => a !== undefined)) return undefined
@@ -193,20 +209,22 @@ function shellScript(words: (string | undefined)[], from: number, node: Command,
   }
   if (c) return words[i] ?? quotedArg(node, base + i - 1)
   if (i < words.length && !stdin) return undefined
-  for (const r of node.redirects) {
-    if (r.type === 'HereDoc') return r.body.text
-    if (r.type === 'HereString' && r.target) return literal(r.target) ?? doubleQuoted(r.target)
-  }
-  return piped
+  return hereText(node) ?? piped
 }
 
-/** Every simple command the shell would run, wrappers peeled, each with its text when `withText`; undefined when any level has a parse error. */
-export function commands(source: string, withText = false): Cmd[] | undefined {
+// Only the messages that start with "unexpected " quote the command's text, which can hold a secret: cut before the quote.
+const safeReason = (message: string): string => (message.startsWith('unexpected ') ? message.split("'")[0]!.trimEnd() : message)
+
+/**
+ * Every simple command the shell would run, wrappers peeled, each with its text when `withText`; undefined when any level
+ * has a parse error: `unread` then gets, once, the first error's message with none of the command's text.
+ */
+export function commands(source: string, withText = false, unread?: (why: string) => void): Cmd[] | undefined {
   const out: Cmd[] = []
-  let unread = false
+  let failed = false
   // >0 while a script or find -exec that xargs runs is read: every command in it is xargs'.
   let underXargs = 0
-  // A pipeline stage's input when the stage before it is a literal echo or printf.
+  // A pipeline stage's input when the stage before it is a literal echo, printf or cat <<E.
   const piped = new Map<CommandNode, string>()
 
   const script = (text: string): void => visit(parse(text), text)
@@ -237,7 +255,7 @@ export function commands(source: string, withText = false): Cmd[] | undefined {
       const name = word.slice(word.lastIndexOf('/') + 1)
       const via = execAt(name, words, at)
       elsewhere ||= via !== undefined
-      const stdin = piped.get(node)
+      const stdin = hereText(node) ?? piped.get(node)
       // ssh with no command runs its stdin on the host's shell.
       if (name === 'ssh' && via !== undefined && via >= words.length && stdin !== undefined) return sub(stdin)
       if (via !== undefined && via < words.length) {
@@ -247,7 +265,7 @@ export function commands(source: string, withText = false): Cmd[] | undefined {
         }
         const remote = words.slice(via).map((_, k) => arg(via + k))
         // An unread word leaves the remote script unread: ssh is then one plain command.
-        // Piped text reaches the remote command's stdin: a heredoc hands it on, so a remote `sh` parses it.
+        // Piped or heredoc text reaches the remote command's stdin: a heredoc hands it on, so a remote `sh` parses it.
         // shortcut: the heredoc feeds the remote script's last command, not its first; track stdin per stage if that misses one.
         if (remote.every(w => w !== undefined)) return sub(stdin === undefined ? remote.join(' ') : `${remote.join(' ')} <<'DECK_STDIN'\n${stdin}\nDECK_STDIN`)
       }
@@ -283,6 +301,15 @@ export function commands(source: string, withText = false): Cmd[] | undefined {
           if (text !== undefined) sub(text)
         } else if (name === 'eval') {
           if (args.every(a => a !== undefined)) sub(args.join(' '))
+        } else if (name === 'trap') {
+          // `trap [--] <script> <signal>`: the shell runs the script at the signal.
+          const first = words[at + 1] === '--' ? at + 2 : at + 1
+          const text = arg(first)
+          if (text !== undefined && text[0] !== '-' && first + 1 < words.length) {
+            const from = out.length
+            sub(text)
+            for (let i = from; i < out.length; i++) out[i]!.trap = true
+          }
         } else if (name === 'find') {
           // -exec and its kin run the words up to `;`, or up to a `+` right after `{}`.
           for (let k = at + 1; k < words.length; k++) {
@@ -301,8 +328,8 @@ export function commands(source: string, withText = false): Cmd[] | undefined {
         }
         return
       }
-      if (name === 'run0' || name === 'sudo') {
-        elsewhere ||= words.slice(at + 1, next).some(w => w !== undefined && (name === 'sudo' ? /^--(?:chroot|host)(?:=|$)|^-[^-]*[Rh]/ : /^--machine(?:=|$)|^-[^-]*M/).test(w))
+      if (name === 'run0' || name === 'sudo' || name === 'systemd-run') {
+        elsewhere ||= words.slice(at + 1, next).some(w => w !== undefined && (name === 'sudo' ? /^--(?:chroot|host)(?:=|$)|^-[^-]*[Rh]/ : name === 'run0' ? /^--machine(?:=|$)|^-[^-]*M/ : /^--(?:machine|host|root-directory)(?:=|$)|^-[^-]*[MH]/).test(w))
       }
       xargs ||= name === 'xargs'
       at = next
@@ -310,7 +337,10 @@ export function commands(source: string, withText = false): Cmd[] | undefined {
   }
 
   const visit = (node: SyntaxNode, src: string): void => {
-    if (node.type === 'Script' && node.errors?.length) unread = true
+    if (node.type === 'Script' && node.errors?.length) {
+      if (!failed) unread?.(safeReason(node.errors[0]!.message))
+      failed = true
+    }
     if (node.type === 'Pipeline') {
       node.commands.forEach((stage, i) => {
         const text = i > 0 ? echoed(node.commands[i - 1]!) : undefined
@@ -322,5 +352,5 @@ export function commands(source: string, withText = false): Cmd[] | undefined {
   }
 
   script(source)
-  return unread ? undefined : out
+  return failed ? undefined : out
 }

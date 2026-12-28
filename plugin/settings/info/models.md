@@ -22,3 +22,13 @@ HOW    Enter a command that prints the key.
 GAIN   A command supplies the key without storing its value in this row.
 
 COST   Grades require the command to work.
+
+## models.graderUrl
+WHAT   Set the address the grader sends its calls to.
+
+WHY    A proxy gateway can take the grader key on its own address only.
+
+HOW    Enter an https address without /v1/messages.
+       Empty: ANTHROPIC_BASE_URL, else https://api.anthropic.com.
+
+COST   The server at this address gets the key and the graded text.

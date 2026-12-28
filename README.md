@@ -1,6 +1,8 @@
 # Claude Deck
 
-Claude Code plugin for the chat layout, status line, metrics, and settings. This release branch contains the public marketplace package.
+Claude Code plugin for the colors, settings, and subagent defaults. This release branch contains the public marketplace package. It needs Claude Code 2.1.352 or later.
+
+Since 0.181.0 the chat layout and the metrics line, and since 0.182.0 the status line, are no longer part of deck. They live in 2 separate plugins, chat-layout and statusbar, which this package does not contain.
 
 ## Install
 

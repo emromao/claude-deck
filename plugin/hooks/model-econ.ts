@@ -1,6 +1,6 @@
 // deck's side of the model economics job (deck/model-econ/): it starts model_econ.py detached at load and
 // once an hour (the job's flock and hour stamp keep runs apart), reads extract.json and job.log from
-// <claudeDir>/claude-deck/model-econ, and gives the page as a file, a local HTTP server or a publish copy.
+// <claudeDir>/claude-deck/model-econ, and gives the page as a file or on a local HTTP server.
 // Every path and setting value goes to sh as a positional argument, never into the shell text; the grader's
 // key command goes to the job as typed, and deck never runs it, so the key never reaches deck or its env.
 import { atom, read } from 'claude-code'
@@ -16,8 +16,8 @@ const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 
 export const JOB_EVERY_MS = 3_600_000
 /** The grade step's daily cap in input tokens per machine (grade.py CAP_TOKENS). */
-export const GRADE_CAP = 500_000
-/** The skill the Models tab's Artifact row runs on the publish copy. */
+export const GRADE_CAP = 750_000
+/** The skill the Models tab's Artifact row runs on the page. */
 export const ARTIFACT_COMMAND = 'deck:model-econ-artifact'
 /** How long startServer waits for the new server's serve.json. */
 const SERVE_WAIT_MS = 3_000
@@ -71,13 +71,20 @@ export function keyCommandOf(values: DeckConfigValues): string {
   return typeof value === 'string' && value.trim() !== '' ? value : ''
 }
 
-/** Starts the job detached (`force`: past this hour's stamp), with the key command when set; resolves when sh returns, never waits for the job. */
+/** Starts the job detached (`force`: past this hour's stamp), with the key command and the grader address when set; resolves when sh returns, never waits for the job. */
 export async function startJob($: EngineInterface, force: boolean): Promise<void> {
   // nohup's fork succeeds even when python3 is missing, so the detached start alone cannot tell.
   const found = await runAtRoot($, ['sh', '-c', 'command -v python3'])
   if (found.exitCode !== 0) throw new Error('python3 not found')
-  const command = keyCommandOf((await read($, CONFIG)).values)
-  await detach($, 'model_econ.py', [...(await jobArgs($)), ...(force ? ['--force'] : []), ...(command !== '' ? ['--key-command', command] : [])])
+  const { values } = await read($, CONFIG)
+  const command = keyCommandOf(values)
+  const url = values['models.graderUrl']
+  await detach($, 'model_econ.py', [
+    ...(await jobArgs($)),
+    ...(force ? ['--force'] : []),
+    ...(command !== '' ? ['--key-command', command] : []),
+    ...(typeof url === 'string' && url.trim() !== '' ? ['--base-url', url.trim()] : []),
+  ])
 }
 
 let watching = false
@@ -197,11 +204,4 @@ export async function serveLines($: EngineInterface, bind: string): Promise<stri
   const user = (await $.env.get('USER')) || '<user>'
   const host = (await runAtRoot($, ['uname', '-n']).catch(() => undefined))?.stdout.trim() || '<host>'
   return [url, `scp ${user}@${host}:${await dataDir($)}/model-econ.html .`]
-}
-
-/** Writes model-econ.publish.html (the page without grade reasons) through the job's --publish-copy; its path. */
-export async function publishCopy($: EngineInterface): Promise<string> {
-  const ran = await runAtRoot($, ['python3', `${$.plugin.root}/model-econ/model_econ.py`, ...(await jobArgs($)), '--publish-copy'])
-  if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || `model_econ.py --publish-copy: exit code ${ran.exitCode}`)
-  return `${await dataDir($)}/model-econ.publish.html`
 }

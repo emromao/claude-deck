@@ -1,5 +1,5 @@
-# Version: 1
-# Last Changed: 2026-11-14 UTC
+# Version: 2
+# Last Changed: 2026-12-24 UTC
 # API checks for the changelog check: the mod API types of the installed Claude Code and their
 # exported names added, removed and changed since the last checked version, then deck's tsc and
 # pytest legs as the CI runs them. Stdlib only; each check returns {"status", "detail", ...lists}.
@@ -22,8 +22,7 @@ EXPORT = re.compile(r"^  export (?:declare )?(?:interface|type|function|const|cl
 HEADER = re.compile(r"^// Written by Claude Code (\S+?)\.?$")
 TSC_ERROR = re.compile(r"^\S.*\(\d+,\d+\): error ")
 # The test paths of the repo's CI python leg; keep both lists the same.
-PYTEST_PATHS = ("deck/hooks", "deck/worktree", "deck/skills/claude-audit/tests", "deck/skills/claude-changelog/tests",
-                "deck/skills/prompt-audit/tests", "deck/economy", "deck/model-econ", "tools")
+PYTEST_PATHS = ("deck", "tools")
 
 
 def bundled_types(version: str, tmp_root: str) -> str | None:

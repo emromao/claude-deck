@@ -5,7 +5,7 @@ import type { DeckConfigValues } from '../types'
 import { claudeDir } from './config'
 import { fileId, logAction } from './economy'
 
-/** The status line's cache state: `time` and `expiresAt` in seconds since the epoch, `tokens` the context of that input. */
+/** The session's cache state, written by cache-state.ts: `time` and `expiresAt` in seconds since the epoch, `tokens` the context of that input. */
 export type DeckCacheState = { time: number; warm: boolean; expiresAt?: number; ttl?: string; tokens?: number }
 
 // The env names that turn prompt caching off: the base switch and one per model family, as the
@@ -16,7 +16,7 @@ const CACHE_OFF_FAMILIES: readonly string[] = ['OPUS', 'SONNET', 'HAIKU', 'FABLE
 // When the session's last main-loop turn started (ms), noted at its turn.complete.
 let turnStart: number | undefined
 
-/** The session's cache state file under Claude's config dir (claudeDir), as the status line names it. */
+/** The session's cache state file under Claude's config dir (claudeDir). */
 export function cacheFile(claude: string, session: string): string {
   return `${claude}/claude-deck/cache/${fileId(session)}.json`
 }
@@ -44,7 +44,7 @@ export function parseCacheState(text: string | undefined): DeckCacheState | unde
 
 /**
  * The TTL and tokens to ask about, or none: no state; a state older than the start of the last
- * main-loop turn (the status line did not run for its response); a warm cache not yet expired; a
+ * main-loop turn (deck has not written one for its response); a warm cache not yet expired; a
  * context under `minTokens`. A resumed session has no turn here, so its first state counts.
  */
 export function coldFacts(

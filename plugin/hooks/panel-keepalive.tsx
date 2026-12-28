@@ -41,7 +41,8 @@ export function drawKeepaliveRow($: EngineInterface, kit: Kit, ttl: RowTtl, row:
         onSubmit={value => {
           submitted(`set-${key}:${state}`)
           closeField($, `${key}:${state}`)
-          saveRow(editValue(ttl, row, state, Number(value)))
+          // An emptied field changes nothing: Number('') is 0.
+          if (value.trim() !== '') saveRow(editValue(ttl, row, state, Number(value)))
         }}
       />
     ) : (

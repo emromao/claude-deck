@@ -5,7 +5,7 @@
 // with the select.enabled switch Off every hook passes the event on (taking a showing highlight
 // off) and no band draws.
 import { atom, read } from 'claude-code'
-import type { EngineInterface, On, PromptEditInput, RenderInput, RenderNode } from 'claude-code'
+import type { EngineInterface, On, RenderInput, RenderNode } from 'claude-code'
 
 import { DEFAULT_CONFIG } from './config'
 import { logError } from './health-log'
@@ -51,34 +51,53 @@ async function refresh($: EngineInterface): Promise<void> {
 // The selection, and the draft the mod last answered with it on; a reload drops both.
 let sel: Sel | null = null
 let shown = ''
+let emptyDraft: boolean | undefined
+// The selection the after-move chord ends after its wait: no edit replaces or extends it.
+let ending: Sel | null = null
 
 const runs = () => (sel ? [decorate(sel, selectionColor)] : [])
 
 // The launch wrapper's key filter (bin/key-filter.py) turns some keys while a selection shows: it
-// reads the flag file CLAUDE_DECK_KEYFLAG names ("off", "0" no selection, "1" one shows). Read once.
+// reads the flag file CLAUDE_DECK_KEYFLAG names ("off", "empty" native empty draft, "0" no selection, "1" one shows). Read once.
 let flagPath: Promise<string | undefined> | undefined
 // The value queued last, and the chain the writes run on one after another, so the last state wins.
 let flagQueued = ''
 let flagWrites: Promise<void> = Promise.resolve()
+// After a failed write: when the next one may run (0: now), and whether the log has the failure.
+const FLAG_RETRY_MS = 30_000
+let flagRetryAt = 0
+let flagLogged = false
+async function flagNow($: EngineInterface): Promise<number> {
+  return $.clock.now().catch(() => Date.now())
+}
 
 /** Queues the flag file's value for the switch and `sel` now, only when it differs from the value
  *  queued last, and waits for the writes queued so far; nothing without CLAUDE_DECK_KEYFLAG. A
- *  failed write is logged, never thrown. */
+ *  failed write is logged once, never thrown, and stops the writes for FLAG_RETRY_MS. */
 async function syncFlag($: EngineInterface): Promise<void> {
   flagPath ??= $.env.get('CLAUDE_DECK_KEYFLAG').then(
     value => value || undefined,
     () => undefined,
   )
   const path = await flagPath
-  const value = !selectionOn ? 'off' : sel ? '1' : '0'
-  if (path === undefined || value === flagQueued) return
+  if (path === undefined) return
+  if (flagRetryAt !== 0 && (await flagNow($)) < flagRetryAt) return
+  if (selectionOn && emptyDraft === undefined) {
+    const box = await $.prompt.read()
+    emptyDraft ??= box.text === ''
+  }
+  const value = !selectionOn ? 'off' : sel ? '1' : emptyDraft ? 'empty' : '0'
+  if (value === flagQueued) return
   flagQueued = value
   flagWrites = flagWrites.then(() =>
     $.fs.write(path, value).then(
-      () => undefined,
-      (err: unknown) => {
-        // The next sync writes it again, unless a newer value is queued already.
+      () => void (flagRetryAt = 0),
+      async (err: unknown) => {
+        // A later sync writes it again, unless a newer value is queued already.
         if (flagQueued === value) flagQueued = ''
+        flagRetryAt = (await flagNow($)) + FLAG_RETRY_MS
+        if (flagLogged) return
+        flagLogged = true
         logError($, `deck: the key filter flag ${path}: ${err instanceof Error ? err.message : String(err)}`)
       },
     ),
@@ -129,18 +148,12 @@ async function clear($: EngineInterface) {
 // Shift+these keys reach prompt.edit from the keyboard; the mod moves its own focus.
 const SHIFT_MOVES: Record<string, Move> = { left: 'char-left', right: 'char-right', home: 'line-start', end: 'line-end' }
 
-// After an image paste the engine puts a space before the next typed key, also after a
-// Shift+Enter newline, which keeps its flag. One key types 1 character, so the space goes.
-function withoutPasteSpace(e: PromptEditInput): PromptEditInput {
-  const k = e.key
-  return k && !k.ctrl && !k.meta && /^ \S$/u.test(e.inputText) ? { ...e, inputText: e.inputText.slice(1) } : e
-}
-
 /** The selection's work at a prompt submit: the undo note goes, the selection and its
  * highlight go. deck's own prompt.submit hook runs it first (the engine takes one
  * prompt.submit registration without a matcher, and deck already holds it). */
-export async function submitSelect($: EngineInterface): Promise<void> {
+export async function submitSelect($: EngineInterface, composerSubmitted: boolean): Promise<void> {
   await synced($, async () => {
+    if (composerSubmitted) emptyDraft = true
     await refresh($)
     if (!selectionOn) {
       sel = null
@@ -156,8 +169,7 @@ export async function submitSelect($: EngineInterface): Promise<void> {
  * the selection, takes its highlight off and passes the event on unchanged; every decoration
  * takes the configured color. */
 export function registerSelect(on: On): void {
-  on('prompt.edit', ($, edit, next) => synced($, async () => {
-    const e = withoutPasteSpace(edit)
+  on('prompt.edit', ($, e, next) => (async () => {
     await refresh($)
     const pass = async () => {
       sel = null
@@ -175,8 +187,16 @@ export function registerSelect(on: On): void {
     const bare = k !== undefined && !k.ctrl && !k.meta
     const move = bare && k.shift ? SHIFT_MOVES[k.key] : undefined
     undo = null
+    if (e.text === '' && bare && k.shift && (move || k.key === 'up' || k.key === 'down')) {
+      sel = null
+      return next(e)
+    }
     // Fail closed: a selection made on another draft than this one is stale.
     if (sel && e.text !== shown) return pass()
+    if (sel && sel === ending) {
+      if (!move) return pass()
+      sel = null
+    }
     if (move) {
       const focus = moveFocus(e.text, sel ? sel.focus : e.cursor, move)
       sel = extend(e.text, sel, e.cursor, move)
@@ -196,9 +216,13 @@ export function registerSelect(on: On): void {
       return { text: e.text, cursor: k.key === 'left' ? start : end, decorations: [] }
     }
     return pass()
-  }))
+  })().then(r => {
+    emptyDraft = r.text === ''
+    return r
+  }).finally(() => syncFlag($)))
 
   on('prompt.change', ($, e, next) => synced($, async () => {
+    emptyDraft = e.text === ''
     await refresh($)
     if (!selectionOn) {
       const had = sel !== null
@@ -230,6 +254,7 @@ export async function selectBand($: EngineInterface, e: RenderInput<'AbovePrompt
   const fill = async (text: string, cursor: number) => {
     shown = text
     const r = await $.prompt.fill({ text, cursor, decorations: runs(), mode: 'replace' })
+    emptyDraft = r.text === ''
     // Refused, or the box dropped characters: the offsets no longer fit the draft.
     const landed = r.isFilled && r.text === text
     if (sel && !landed) await clear($)
@@ -242,7 +267,7 @@ export async function selectBand($: EngineInterface, e: RenderInput<'AbovePrompt
   }
   const step = (move: Move) => async () => {
     const box = await $.prompt.read()
-    const from = sel && box.text === shown ? sel : null
+    const from = sel && sel !== ending && box.text === shown ? sel : null
     const focus = moveFocus(box.text, from ? from.focus : box.cursor, move)
     sel = extend(box.text, from, box.cursor, move)
     await fill(box.text, sel ? realCursor(sel) : focus)
@@ -287,8 +312,11 @@ export async function selectBand($: EngineInterface, e: RenderInput<'AbovePrompt
   const afterMove = async () => {
     const was = sel
     if (!was) return
+    ending = was
     await $.clock.sleep(100)
     if (sel === was) await clear($)
+    // Ctrl+Z can bring a cut selection back.
+    if (ending === was) ending = null
   }
 
   const press: Record<keyof typeof ACTIONS, (p: { surface: typeof e.surface }) => Promise<unknown>> = {

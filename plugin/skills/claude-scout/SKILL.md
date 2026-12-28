@@ -12,9 +12,8 @@ goes to the end with no other question to the operator: the audit ends with its 
 proposal and waits for the ids to apply (3c can end a turn to wait for the
 audit; the audit's exit notice resumes the run).
 
-The collector is `"${CLAUDE_SKILL_DIR}/../claude-audit/collect.py"`. The run dir is the newest
-directory under `<home>/.claude/claude-deck/hygiene/` holding `summary.json`; step 2's `scan`
-creates it.
+The collector is `"${CLAUDE_SKILL_DIR}/../claude-audit/collect.py"`. Step 2's `scan`
+creates the run dir, and its `latest` call prints the path as `run_dir`: that path is `<run-dir>` below.
 
 ## 1. Gate
 
@@ -42,11 +41,17 @@ among `haiku`, `sonnet`, `opus`, `fable`, else the alias of this session's famil
 
 ## 2. Collect
 
-Run one Bash call, with an explicit timeout of 300 s (it runs `claude doctor`, a headless
-`/context` and the plugin-cost calls); print the line it emits:
+Run 2 Bash calls, one after the other. The first has an explicit timeout of 300 s (it runs
+`claude doctor`, a headless `/context` and the plugin-cost calls); print the 2 lines it emits:
 
 ```
-python3 "${CLAUDE_SKILL_DIR}/../claude-audit/collect.py" scan --days 30 | python3 -c 'import json,sys; s=json.load(sys.stdin); print(json.dumps({"ts": s["ts"], "mine": s["mine"], "absent": s["absent"], "context": s.get("context")}))' && python3 "${CLAUDE_SKILL_DIR}/../claude-audit/script_suggest.py" run --force >/dev/null
+python3 "${CLAUDE_SKILL_DIR}/../claude-audit/collect.py" scan --days 30 | python3 -c 'import json,sys; s=json.load(sys.stdin); print(json.dumps({"ts": s["ts"], "mine": s["mine"], "absent": s["absent"], "context": s.get("context")}))' && python3 "${CLAUDE_SKILL_DIR}/../claude-audit/collect.py" latest --max-age 3600
+```
+
+The second has an explicit timeout of 600 s, because it reads every transcript of the window:
+
+```
+python3 "${CLAUDE_SKILL_DIR}/../claude-audit/script_suggest.py" run --force >/dev/null
 ```
 
 The run dir now holds `summary.json`, `candidates.json`, `files.json`, `rules.json`,

@@ -40,11 +40,13 @@ HOW    At a turn's end the hook reads the transcript for the worktrees and branc
        started (a run_in_background call or a command moved to the background) and
        blocks the end once while one still runs.
        Each worktree or branch is reported once; a new one blocks again.
+       The check waits while a background task runs, a dev server too.
        The hook runs only when python3 is installed.
 
 GAIN   Work the session opened is finished, merged or removed instead of lingering.
 
-COST   One more turn while work is open, and a transcript scan at every turn's end.
+COST   One more turn while work is open, and a scan of the transcript's new part at
+       every turn's end.
        A subagent ends one turn later while a background job of its own still runs.
 
 ## hooks.localTime

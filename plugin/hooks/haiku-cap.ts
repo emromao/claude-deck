@@ -9,7 +9,7 @@ import { DEFAULT_CONFIG } from './config'
 import { logAction } from './economy'
 import { logError } from './health-log'
 import { familyOf } from './pin'
-import { stepTotals } from './step-usage'
+import { lastStep } from './step-usage'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 
@@ -29,7 +29,7 @@ export function registerHaikuCap(on: On): void {
     const id = e.agentId
     if (id === undefined || typeof cap !== 'number' || !(cap > 0)) return next(e)
     if (noted.has(id)) return next(e)
-    const t = stepTotals(id)
+    const t = lastStep(id)
     if (t === undefined || familyOf(t.model) !== 'haiku' || t.context < cap) return next(e)
     const r = await next(e)
     // A call another hook refused carries no note: the next call that runs gets it.

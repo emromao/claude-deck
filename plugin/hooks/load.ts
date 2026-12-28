@@ -1,3 +1,5 @@
+import { cut } from './grid'
+
 /** Busy and total jiffies from the aggregate `cpu` line of /proc/stat. */
 export type CpuSample = { busy: number; total: number }
 
@@ -44,17 +46,25 @@ export function tokText(n: number): string {
   return n < 1000 ? String(n) : n < 1_000_000 ? unit(1000, 'k') : unit(1_000_000, 'M')
 }
 
+/** The model ids of spend-unpriced.txt (1 per line, written by economy/spend-scan.py, which holds the same id rule), at most 20. */
+export function unpricedIds(file: string | undefined): string[] {
+  return (file ?? '').split('\n').filter(id => /^[A-Za-z0-9._:/@[\]-]{1,80}$/.test(id)).slice(0, 20)
+}
+
 /**
  * The card's spend line from spend.txt (`<day> <today usd> <mtd usd> <today tokens> <mtd tokens>`, written by
  * economy/spend-scan.py); empty for a missing or malformed file, or one of another day than `today`.
+ * `unpriced`: the models with no price, whose calls count as $0; the line names the first.
  */
-export function spendText(file: string | undefined, today: string, tokens: boolean): string {
+export function spendText(file: string | undefined, today: string, tokens: boolean, unpriced: readonly string[] = []): string {
   const m = /^(\d{4}-\d{2}-\d{2}) (\d+\.\d{2}) (\d+\.\d{2}) (\d{1,15}) (\d{1,15})\n?$/.exec(file ?? '')
   if (!m || m[1] !== today) return ''
   const tok = (n: string) => (tokens ? ` ${tokText(Number(n))}` : '')
   // Whole dollars with the locale's group separator: 7842 -> $7,842 (or $7.842).
   const usd = (n: string) => `$${Math.round(Number(n)).toLocaleString()}`
-  return ` today ${usd(m[2]!)}${tok(m[4]!)} │ mtd ${usd(m[3]!)}${tok(m[5]!)} `
+  const more = unpriced.length > 1 ? ` +${unpriced.length - 1}` : ''
+  const noPrice = unpriced.length > 0 ? `│ no price: ${cut(unpriced[0]!, 24)}${more} ` : ''
+  return ` today ${usd(m[2]!)}${tok(m[4]!)} │ mtd ${usd(m[3]!)}${tok(m[5]!)} ${noPrice}`
 }
 
 /** The card's lines at one width, right-aligned, with a rule between them: one clean block. */

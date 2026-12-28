@@ -1,4 +1,43 @@
 {
-  "version": "2.1.347",
-  "checked_at": "2026-12-15T16:54:07-03:00"
+  "version": "2.1.354",
+  "checked_at": "2026-12-21T19:40:30-03:00",
+  "pending": [
+    {
+      "id": "2.1.354-02",
+      "version": "2.1.354",
+      "target": "deck",
+      "item": "Added Claude Sonnet 5.6 (`claude-sonnet-5-6`), now the default Sonnet model on most plans and providers — 1M context, $2/$10 per Mtok",
+      "where": [
+        "hooks/claude.ts:53"
+      ],
+      "action": "change",
+      "impact": "Sonnet alias map still pins claude-sonnet-5-5; default Sonnet is now 5.6"
+    },
+    {
+      "id": "2.1.354-03",
+      "version": "2.1.354",
+      "target": "deck",
+      "item": "Changed Opus 5.5 and Sonnet 5.5 picks saved to your account to move to 5.6 (on Enterprise, once an admin allows it); model IDs in settings stay. To go back, use `/model claude-opus-5-5`",
+      "where": [
+        "hooks/claude.ts:52",
+        "hooks/claude.ts:53",
+        "settings/info/claude.md:19",
+        "settings/info/claude.md:33"
+      ],
+      "action": "change",
+      "impact": "Where the provider moves saved picks to 5.6, deck still writes effort to the 5.5 IDs. Resolve the active IDs and preserve explicit 5.5 picks."
+    },
+    {
+      "id": "2.1.354-04",
+      "version": "2.1.354",
+      "target": "deck",
+      "item": "Changed effort to start at medium on Opus 5.6 and Sonnet 5.6: a level or auto-compact window you saved for Opus 5.5 or Sonnet 5.5 doesn't carry over. Set it again with `/effort` or `/autocompact`",
+      "where": [
+        "settings/info/claude.md:19",
+        "settings/info/claude.md:33"
+      ],
+      "action": "change",
+      "impact": "Saved effort keyed to 5.5 no longer carries over to 5.6 on the Opus and Sonnet rows"
+    }
+  ]
 }

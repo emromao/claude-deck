@@ -1,11 +1,11 @@
-# Version: 3
-# Last Changed: 2026-11-15 UTC
+# Version: 5
+# Last Changed: 2026-12-24 UTC
 """Read-only checks on Claude Code worktrees (`<main checkout>/.claude/worktrees/<name>`).
 
 Nothing here changes a repo: worktree_clean.py acts on these answers. A git error in a check
-that decides "safe to delete" raises (status, unsafe_ignored, has_submodules, idle_s) or
-answers the keeping side (safe_head, merged -> False), so a failure never looks like a clean,
-merged worktree.
+that decides "safe to delete" raises (status, unsafe_ignored, hidden_edits, has_submodules,
+idle_s) or answers the keeping side (safe_head, merged -> False; reflog_lost -> True), so a
+failure never looks like a clean, merged worktree.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import subprocess
 from dataclasses import dataclass
 
 GIT_TIMEOUT_S = 10
-REBUILDABLE = {".venv", "node_modules", "__pycache__", "dist", ".pytest_cache"}
+REBUILDABLE = {".venv", "node_modules", "__pycache__", "dist", ".pytest_cache", ".ruff_cache"}
 CLAUDE_LOCK = re.compile(r"^claude (session|agent) \S+ \(pid (\d+) start (\d+)\)$")
 DEFAULT_REFS = ("refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master")
 
@@ -29,9 +29,10 @@ class Worktree:
     prunable: bool
 
 
-def _git(path: str, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", path, *args], timeout=GIT_TIMEOUT_S, text=True,
-                          capture_output=True, check=False)
+def _git(path: str, *args: str, timeout: float = GIT_TIMEOUT_S,
+         stdin: str | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", path, *args], timeout=timeout, text=True,
+                          capture_output=True, check=False, input=stdin)
 
 
 def _git_out(path: str, *args: str) -> str:
@@ -147,6 +148,13 @@ def unsafe_ignored(path: str) -> list[str]:
             if code == "!!" and not REBUILDABLE.intersection(p.rstrip("/").split("/"))]
 
 
+def hidden_edits(path: str) -> bool:
+    # git status skips a skip-worktree (S) or assume-unchanged (lower-case) file, edited or not.
+    # A sparse checkout's S files are absent from the disk: nothing to lose there.
+    return any((e[0] == "S" or e[0].islower()) and os.path.lexists(os.path.join(path, e[2:]))
+               for e in _git_out(path, "ls-files", "-v", "-z").split("\0") if e)
+
+
 def has_submodules(path: str) -> bool:
     # A forced remove deletes every submodule git dir in the worktree's git dir, with work that a
     # backup branch holds only as a gitlink (also a deinit'ed or `git rm`ed submodule's).
@@ -164,11 +172,29 @@ def safe_head(main: str, wt: Worktree) -> bool:
     return r.returncode == 0 and bool(r.stdout.strip())
 
 
-def merged(main: str, wt: Worktree) -> bool:
+def _default_ref(main: str) -> str | None:
     for ref in DEFAULT_REFS:
         if _git(main, "rev-parse", "--verify", "--quiet", ref + "^{commit}").returncode == 0:
-            return _git(main, "merge-base", "--is-ancestor", wt.head, ref).returncode == 0
-    return False
+            return ref
+    return None
+
+
+def merged(main: str, wt: Worktree) -> bool:
+    ref = _default_ref(main)
+    return ref is not None and _git(main, "merge-base", "--is-ancestor", wt.head, ref).returncode == 0
+
+
+def reflog_lost(main: str, wt: Worktree) -> bool:
+    """True when HEAD's reflog names a commit that neither HEAD nor the default ref has (a reset)."""
+    moves = _git_out(wt.path, "log", "-g", "--format=%H", "HEAD")
+    if not moves:  # reflogs are off
+        return False
+    ref = _default_ref(main)
+    # HEAD outlives the worktree: its branch, another ref or the backup commit holds it.
+    kept = ["^" + r for r in (ref, wt.head) if r]
+    # stdin: a long reflog passes the argv limit. "^ref": older gits apply --not to stdin too.
+    r = _git(main, "rev-list", "-n", "1", "--stdin", *kept, stdin=moves)
+    return r.returncode != 0 or bool(r.stdout.strip())  # it fails on a pruned commit
 
 
 def _newest_mtime(path: str) -> float:

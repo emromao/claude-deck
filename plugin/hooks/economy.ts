@@ -10,7 +10,6 @@ import { rejected, rewrite } from './cmd-diet'
 import { claudeDir, DEFAULT_CONFIG, fileId } from './config'
 import { logError } from './health-log'
 import { heldOut } from './holdout'
-import { staleTurnFiles } from './metrics'
 import { runAtRoot } from './run'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
@@ -21,6 +20,11 @@ let logQueue: Promise<void> = Promise.resolve()
 const cmdOff = new Set<string>()
 // The permission mode each loop ('main' or a subagent's id) last ran under, as its classic events carry it.
 const modes = new Map<string, string>()
+
+/** The files with a listed suffix in a folder listing last changed more than `days` days before `now`. */
+export function staleTurnFiles(entries: readonly { name: string; kind: string; mtimeMs: number }[], now: number, days = 30, suffixes: readonly string[] = ['.jsonl']): string[] {
+  return entries.filter(entry => entry.kind === 'file' && suffixes.some(suffix => entry.name.endsWith(suffix)) && now - entry.mtimeMs > days * 86_400_000).map(entry => entry.name)
+}
 
 /** Whether the economy switch `name` is On: only a stored true is, so a fresh install runs none. */
 export function economyOn(values: DeckConfigValues, name: string): boolean {

@@ -7,7 +7,7 @@
 import { atom, read } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import { claudeDir, DEFAULT_CONFIG, isObject } from './config'
+import { cacheHome, claudeDir, DEFAULT_CONFIG, isObject } from './config'
 import { forcedNote, inertNote, MANAGED_DIRS, readLayers } from './forced'
 import { firstLine } from './grid'
 import { healthDir } from './health-log'
@@ -18,18 +18,22 @@ import { newestReport, renderReport, reportShort } from './report-text'
 import { runAtRoot, writeWhole } from './run'
 import { scrub, scrubText } from './scrub'
 import { parseObject } from './settings-file'
+import { stateEntries, type StateEntry, type StateListing } from './state-registry'
 import { runTime } from './tools-tab'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 
 export const REPORT_DIR = 'claude-deck-reports'
 export const HEALTH_REPORT_MS = 30_000
-export const ECONOMY_REPORT_MS = 120_000
+export const ECONOMY_REPORT_MS = 600_000
 
 export type ReportKind = 'health' | 'economy'
-export type ReportState = { running: boolean; path?: string; error?: string }
+/** `since`: the running press's start, epoch ms. */
+export type ReportState = { running: boolean; since?: number; path?: string; error?: string }
 
 const RUN_MS = 5000
+// A slow disk: the report then shows no folder sizes, inside HEALTH_REPORT_MS.
+const DU_MS = 15_000
 const LOG_LINES = 200
 const TOOLS: readonly string[] = ['bash', 'python3', 'grep']
 // A new file made empty with mode 0600: noclobber fails on an existing path (a symlink to a file
@@ -176,6 +180,24 @@ async function sizesOf($: EngineInterface, folder: string): Promise<Record<strin
   })))
 }
 
+/** Every folder directly under deck's config and cache folders, and each base's own files, beside the registry's rows (stateEntries). */
+async function stateOf($: EngineInterface, config: string): Promise<StateEntry[]> {
+  const [cache, now] = await Promise.all([cacheHome($), $.clock.now()])
+  const roots: [StateListing['base'], string][] = [...(cache === undefined ? [] : [['cache', `${cache}/claude-deck`] as [StateListing['base'], string]]), ['config', `${config}/claude-deck`]]
+  const found = (await Promise.all(roots.map(async ([base, root]) => {
+    const all = await $.fs.list(root).catch(() => null)
+    const own = all?.filter(one => one.kind !== 'dir') ?? null
+    const inner = await Promise.all((all ?? []).filter(one => one.kind === 'dir').map(async ({ name }) =>
+      ({ base, folder: name, path: `${root}/${name}`, entries: await $.fs.list(`${root}/${name}`).catch(() => null), size: null })))
+    return [{ base, folder: '', path: '', entries: own, size: own?.reduce((sum, one) => sum + one.size, 0) ?? null }, ...inner]
+  }))).flat()
+  const paths = found.flatMap(one => (one.path === '' ? [] : [one.path]))
+  // du exits 1 for a subfolder it cannot read, yet prints the rest: its lines count, not its exit code.
+  const ran = paths.length === 0 ? undefined : await runAtRoot($, ['du', '-sk', '--', ...paths], { timeoutMs: DU_MS }).catch(() => undefined)
+  const sizes = new Map((ran?.stdout ?? '').split('\n').map(line => [line.slice(line.indexOf('\t') + 1), parseInt(line, 10) * 1024]))
+  return stateEntries(found.map(({ path, ...one }) => ({ ...one, size: one.size ?? sizes.get(path) ?? null })), now)
+}
+
 /** The first managed settings dir that holds a managed-settings.json or .d, as readManaged picks it; null for none. */
 async function managedDir($: EngineInterface): Promise<string | null> {
   for (const dir of MANAGED_DIRS) {
@@ -199,7 +221,7 @@ export async function healthReport($: EngineInterface): Promise<string> {
   const { summary, data } = await within($, HEALTH_REPORT_MS, 'the health report', async () => {
     const [dir, home, health] = await Promise.all([claudeDir($), $.env.get('HOME'), healthDir($)])
     const folders = [...(home ? [`${home}/.cache/claude-deck`] : []), `${dir}/claude-deck`]
-    const [result, host, versions, config, layers, keybindings, errors, hookExits, sizes, configDir, managed, proc] = await Promise.all([
+    const [result, host, versions, config, layers, keybindings, errors, hookExits, unreadCommands, sizes, state, configDir, managed, proc] = await Promise.all([
       runChecks($, lastHealth()),
       hostName($),
       versionsOf($),
@@ -208,7 +230,9 @@ export async function healthReport($: EngineInterface): Promise<string> {
       $.fs.read(`${dir}/keybindings.json`).catch(() => undefined),
       logLines($, `${health}/errors.jsonl`),
       logLines($, `${health}/hook-exits.jsonl`),
+      logLines($, `${health}/unread-commands.jsonl`),
       Promise.all(folders.map(async folder => [folder, await sizesOf($, folder)])).then(Object.fromEntries),
+      stateOf($, dir),
       $.env.get('CLAUDE_CONFIG_DIR'),
       managedDir($),
       $.fs.exists('/proc/meminfo').catch(() => false),
@@ -230,7 +254,9 @@ export async function healthReport($: EngineInterface): Promise<string> {
       settings: { statusLine: layers.user?.statusLine ?? null, bindings: bindingsOf(keybindings), forced },
       errors,
       hookExits,
+      unreadCommands,
       sizes,
+      state,
       platform: { CLAUDE_CONFIG_DIR: configDir ?? null, managedDir: managed, proc },
     }
     return { summary, data }
@@ -266,7 +292,7 @@ export function reportState(kind: ReportKind): ReportState {
  */
 export async function runReport($: EngineInterface, kind: ReportKind, make: () => Promise<string>, redraw: () => void): Promise<string | undefined> {
   if (states[kind].running) return undefined
-  states[kind] = { running: true }
+  states[kind] = { running: true, since: Date.now() }
   redraw()
   let path: string | undefined
   try {

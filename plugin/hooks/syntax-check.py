@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """PostToolUse hook (Edit, Write): an edited JSON or YAML file must still parse.
 
-A `.json` file is read with json.load; a `.yml`/`.yaml` one with yaml.safe_load_all (so a
-file of several `---` documents passes), only when PyYAML is installed, else it is skipped.
+A `.json` file is read with json.load; a `.yml`/`.yaml` one with yaml.compose_all (so a file
+of several `---` documents passes, and an application's own tags, such as `!Ref`, do too), only
+when PyYAML is installed, else it is skipped.
 A YAML file over 1 MiB is skipped too: its parse can cost more than the hook may take.
 A file that does not parse goes back to the agent: exit 2, the error on stderr. A
 JSON-with-comments file (tsconfig*.json, jsconfig*.json, devcontainer.json, .devcontainer.json,
@@ -12,8 +13,8 @@ a .json under .vscode/) is skipped, known by its name; any other .json that fail
 Fails open: a bad payload, another file type or a file that cannot be read exits 0 quietly.
 Runs only while the deck panel's hooks switch is On (when-on.sh). Standard library only.
 """
-# Version: 4
-# Last Changed: 2026-11-15 UTC
+# Version: 5
+# Last Changed: 2026-12-24 UTC
 
 import fnmatch
 import json
@@ -26,7 +27,7 @@ JSONC_NAMES = ("tsconfig*.json", "jsconfig*.json", "devcontainer.json", ".devcon
 # A JSON string (kept whole), else a comment; then a string, else a comma before a closing bracket.
 JSONC_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*|/\*.*?\*/', re.DOTALL)
 JSONC_COMMA = re.compile(r'("(?:[^"\\\n]|\\.)*")|,(?=\s*[}\]])')
-YAML_MAX = 1 << 20  # bytes: a bigger YAML is never parsed (alias expansion burns CPU on it)
+YAML_MAX = 1 << 20  # bytes: a bigger YAML is never parsed (it burns CPU)
 
 
 def jsonc(path: str) -> bool:
@@ -81,7 +82,8 @@ def problem(path: str):
             return None
         try:
             with open(path, encoding="utf-8") as fh:
-                list(yaml.safe_load_all(fh))
+                for _ in yaml.compose_all(fh, Loader=yaml.SafeLoader):  # syntax only: builds no value
+                    pass
         except OSError:
             return None
         except Exception as exc:  # noqa: BLE001 - yaml.YAMLError or a decode error

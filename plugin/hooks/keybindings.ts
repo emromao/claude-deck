@@ -55,7 +55,7 @@ export function keySetOf(target: string | undefined): { keys: Readonly<Record<st
 // Pairs an earlier deck wrote and no set owns now: a merge in their context takes each out while
 // it still holds deck's action, so an install that had them loses them on its next press.
 const RETIRED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
-  Chat: { 'meta+a': 'abovePrompt:toggle', 'meta+a a': 'chat:cycleMode', 'meta+a u': 'abovePrompt:toggle' },
+  Chat: { 'meta+a': 'abovePrompt:toggle', 'meta+a a': 'chat:cycleMode', 'meta+a u': 'abovePrompt:toggle', 'meta+a t': 'footer:clearSelection' },
 }
 
 // One bindings block; the objects stay the parsed file's own, so a merge mutates them in place.
@@ -171,22 +171,6 @@ export function userKey(text: string | undefined, keys: Readonly<Record<string, 
   )
 }
 
-export function textKeysOn(text: string | undefined): boolean {
-  return keysOn(text, TEXT_KEYS, 'Global')
-}
-
-export function mergeTextKeys(text: string | undefined, on: boolean): string | undefined {
-  return mergeKeys(text, on, TEXT_KEYS, 'Global')
-}
-
-export function chatKeysOn(text: string | undefined): boolean {
-  return keysOn(text, CHAT_KEYS, 'Chat')
-}
-
-export function mergeChatKeys(text: string | undefined, on: boolean): string | undefined {
-  return mergeKeys(text, on, CHAT_KEYS, 'Chat')
-}
-
 /** Sets or clears one key set's bindings of ~/.claude/keybindings.json in the settings queue; a file
  *  Claude would refuse stays, said in the thrown error. With `backup`, the file is copied aside first. */
 export async function writeKeys($: EngineInterface, keys: Readonly<Record<string, string>>, context: string, on: boolean, backup = false): Promise<void> {
@@ -197,7 +181,7 @@ export async function writeKeys($: EngineInterface, keys: Readonly<Record<string
  *  wait for itself), under the file's lock, so another session's write cannot land between them. */
 export async function writeKeysNow($: EngineInterface, keys: Readonly<Record<string, string>>, context: string, on: boolean, backup: boolean): Promise<void> {
   const path = `${await claudeDir($)}/keybindings.json`
-  await withFileLock($, `${path}.lock.d`, async () => {
+  await withFileLock($, `${path}.lock.d`, async mine => {
     const text = (await $.fs.exists(path)) ? await $.fs.read(path) : undefined
     const merged = mergeKeys(text, on, keys, context)
     if (merged === undefined) {
@@ -213,6 +197,6 @@ export async function writeKeysNow($: EngineInterface, keys: Readonly<Record<str
     }
     if (merged === text) return
     if (backup) await backupFile($, path)
-    await writeWhole($, path, merged)
+    await writeWhole($, path, merged, mine)
   })
 }

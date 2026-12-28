@@ -1,5 +1,5 @@
-# Version: 2
-# Last Changed: 2026-12-12 UTC
+# Version: 3
+# Last Changed: 2026-12-24 UTC
 # Computes the manager's model and effort for /deck:consult and /deck:escalate: the session's pair
 # (its pin file while the pin row is on, else --model and --effort, settings.json effortLevel, high)
 # one step up the 2 ladder settings, plus the session's transcript path and peer name. Prints 1 JSON
@@ -53,7 +53,7 @@ def family(model_id: str) -> str | None:
     plus a GPT id, which climbs from the opus step)."""
     name = next((name for name in MODEL_KEYS
                  if model_id == name or model_id.startswith(f"{name}[") or f"-{name}-" in model_id), None)
-    if name is None and re.match(r"(gw/)?gpt-", model_id):
+    if name is None and re.match(r"(?:[\w.-]+/)?gpt-", model_id):
         return "opus"
     return name
 

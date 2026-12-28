@@ -1,16 +1,17 @@
 // The runaway-spend guard (economy rows "Spend soft bar" and "Spend hard bar"): the turn's spend is the
-// session's cost since the last prompt.submit, main and its subagents. A tool call past a bar waits on one
-// question, "Turn spend $X: continue?", in the main session. No answer before the waiting agent's prompt
+// session's cost since the last prompt a person typed, main and its subagents. A tool call past a bar waits on one
+// question in the main session (ask() below has its text). No answer before the waiting agent's prompt
 // cache expires: past the soft bar the turn goes on, past the hard bar it stops. A stop refuses every
 // later tool call of the turn. Interactive sessions only; any failure lets the call run.
 import { atom, read } from 'claude-code'
-import type { EngineInterface, On, ToolCallInput } from 'claude-code'
+import type { EngineInterface, On, PromptSubmitInput, ToolCallInput } from 'claude-code'
 
 import { ownCacheFacts } from './cache-guard'
 import { DEFAULT_CONFIG } from './config'
 import { logAction } from './economy'
 import { logError } from './health-log'
 import { setAgent } from './run'
+import { sentByHc } from './run-visible'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 
@@ -24,8 +25,8 @@ const WAIT_OF_TTL: Record<Ttl, number> = { '5m': 240_000, '30m': 1_500_000, '1h'
 
 type Ttl = '5m' | '30m' | '1h'
 type Outcome = 'continue' | 'stop' | 'auto-continue' | 'auto-stop'
-// One turn: the cost at its prompt, the next ask at each bar (0: that bar off), each bar's step, the stop text once stopped.
-type Turn = { base: number; soft: number; hard: number; softStep: number; hardStep: number; stopped?: string }
+// One turn: its session id, the cost at its prompt, the next ask at each bar (0: that bar off), each bar's step, the stop text once stopped.
+type Turn = { session: string; base: number; soft: number; hard: number; softStep: number; hardStep: number; stopped?: string }
 
 // One flag per process: a /clear or a resume changes the session id, never whether a person is at the prompt.
 let interactive = false
@@ -71,18 +72,33 @@ export function noteStep($: EngineInterface, agentId: string | undefined): void 
 }
 
 /**
- * For every `prompt.submit` that goes out: a new turn in an interactive session, its spend counted from
- * the cost now; the stop and the stepped bars of the turn before are gone.
+ * Whether prompt `e` starts a new spend turn: a person typed it, here or through Remote Control, and no agent did
+ * through `hc send`. With no turn `running` in this session any prompt does, so an unattended session has a guard.
  */
-export async function startTurn($: EngineInterface): Promise<void> {
+export function startsTurn(e: Pick<PromptSubmitInput, 'text' | 'origin'>, running: boolean): boolean {
+  const kind = e.origin?.kind
+  return !running || kind === 'bridge' || (kind === 'composer' && !sentByHc(e.text))
+}
+
+/**
+ * For every `prompt.submit` that goes out: when it starts a turn (startsTurn) in an interactive session, the spend
+ * counts from the cost now; the stop and the stepped bars of the turn before are gone.
+ */
+export async function startTurn($: EngineInterface, e: PromptSubmitInput): Promise<void> {
+  if (!interactive) {
+    turn = undefined
+    return
+  }
+  // A new session id (a /clear, a resume) has no turn yet: its cost counts from another base.
+  const session = await $.session.id()
+  if (!startsTurn(e, turn?.session === session)) return
   turn = undefined
-  if (!interactive) return
   const [usage, { values }] = await Promise.all([$.session.usage(), read($, CONFIG)])
   const usd = usage.cost?.usd
   if (usd === undefined) return
   const soft = bar(values['economy.spendSoft'])
   const hard = bar(values['economy.spendHard'])
-  if (soft > 0 || hard > 0) turn = { base: usd, soft, hard, softStep: soft, hardStep: hard }
+  if (soft > 0 || hard > 0) turn = { session, base: usd, soft, hard, softStep: soft, hardStep: hard }
 }
 
 /** The TTL of agent `agentId`'s cache: main's from its cache state, a subagent's from the Subagent cache setting; 5m when unknown. */
@@ -100,7 +116,7 @@ async function ttlOf($: EngineInterface, agentId: string | undefined): Promise<T
 async function source($: EngineInterface, agentId: string | undefined): Promise<string> {
   if (agentId === undefined) return ''
   const agent = (await $.agent.list().catch(() => [])).find(one => one.id === agentId)
-  return agent === undefined ? ` (subagent ${agentId})` : ` (subagent ${agent.type}: ${agent.description})`
+  return agent === undefined ? ` (asked by subagent ${agentId})` : ` (asked by subagent ${agent.type}: ${agent.description})`
 }
 
 /** Asks once for turn `t` at `spend`, past the hard bar when `hard`, and applies the answer: a stop or the stepped bars. */
@@ -108,7 +124,7 @@ async function ask($: EngineInterface, e: ToolCallInput, t: Turn, spend: number,
   const [ttl, who, now] = await Promise.all([ttlOf($, e.agentId), source($, e.agentId), $.clock.now()])
   waitEnd = deadline(lastStep.get(e.agentId ?? 'main'), now, ttl)
   // No answer: the wait ran out (the dialog hook below), the dialog was dismissed, or free text under Other.
-  const answer = await $.ui.ask(`Turn spend $${spend.toFixed(2)}${who}: continue?`, { options: ['Continue', 'Stop'], header: SPEND_HEADER }).then(
+  const answer = await $.ui.ask(`Turn spend $${spend.toFixed(2)} since your last prompt, subagents included${who}: continue?`, { options: ['Continue', 'Stop'], header: SPEND_HEADER }).then(
     a => (a === 'Continue' ? 'continue' : a === 'Stop' ? 'stop' : undefined),
     () => undefined,
   )

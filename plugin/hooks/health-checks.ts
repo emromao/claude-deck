@@ -1,4 +1,4 @@
-// The health checks that read settings-side files: deck's install, its config file, the status line,
+// The health checks that read settings-side files: deck's install, its config file,
 // the key sets and the forced rows. Each is a pure function over the inputs readInputs reads once.
 import { atom, read } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
@@ -6,10 +6,10 @@ import type { EngineInterface } from 'claude-code'
 import type { DeckAgentRule, DeckConfigValues } from '../types'
 import { agentFiles, conflictLine, modelConflicts, readInstructions } from './agents'
 import { claudeDir, DEFAULT_CONFIG, isObject, parseStored } from './config'
+import { MODEL_IDS } from './claude'
 import { readManaged, sessionWarnings } from './forced'
 import { keySetOf, keysOn } from './keybindings'
 import { parseObject, readSettings } from './settings-file'
-import { isDeckCommand, managedStatusLine, statusCommand } from './statusline'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 
@@ -18,7 +18,7 @@ export type HealthStatus = 'pass' | 'problem' | 'info'
 export type HealthCheck = { id: string; status: HealthStatus; fact: string; cause: string; fix: string; ignoreKey?: string }
 export type HealthInputs = {
   values: DeckConfigValues; dir: string; root: string; now: number
-  manifest?: string; installed?: string; settings?: string; keybindings?: string; config?: string
+  manifest?: string; installed?: string; settings?: string; keybindings?: string; config?: string; drift?: string
   env: Readonly<Record<string, string | undefined>>
   managed?: Record<string, unknown>; deckFiles: { name: string; mtimeMs: number }[]
 }
@@ -32,7 +32,7 @@ export async function readInputs($: EngineInterface): Promise<HealthInputs> {
   const dir = await claudeDir($)
   const root = $.plugin.root
   const text = (path: string): Promise<string | undefined> => $.fs.read(path).catch(() => undefined)
-  const [config, now, manifest, installed, settings, keybindings, stored, managed, deckFiles, env] = await Promise.all([
+  const [config, now, manifest, installed, settings, keybindings, stored, drift, managed, deckFiles, env] = await Promise.all([
     read($, CONFIG),
     $.clock.now(),
     text(`${root}/.claude-plugin/plugin.json`),
@@ -40,6 +40,7 @@ export async function readInputs($: EngineInterface): Promise<HealthInputs> {
     readSettings($).then(one => one.text, () => undefined),
     text(`${dir}/keybindings.json`),
     text(`${dir}/claude-deck/config.json`),
+    text(`${dir}/claude-deck/spend-drift.txt`),
     readManaged($).catch(() => undefined),
     $.fs.list(`${dir}/claude-deck`).catch(() => []),
     // The engine lists each env name a module reads, so every $.env.get takes a literal.
@@ -51,7 +52,7 @@ export async function readInputs($: EngineInterface): Promise<HealthInputs> {
     ]).then(([ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS, CLAUDE_CODE_EXPERIMENTAL_CODE_MODE]) =>
       ({ ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_CUSTOM_HEADERS, CLAUDE_CODE_EXPERIMENTAL_CODE_MODE })),
   ])
-  return { values: config.values, dir, root, now, manifest, installed, settings, keybindings, config: stored, managed, deckFiles, env }
+  return { values: config.values, dir, root, now, manifest, installed, settings, keybindings, config: stored, drift, managed, deckFiles, env }
 }
 
 /** install.version: the marketplace copy deck runs from is the installed one, at its manifest's version, the only deck copy enabled. */
@@ -95,23 +96,6 @@ export function configCheck(inp: HealthInputs, lastPass?: number, previous?: num
     ? `compare ${inp.dir}/claude-deck/${copies[0]!.name} with config.json, then delete the copy`
     : 'fix config.json, or change a row: deck keeps it as config.json.bad-<ms>'
   return { id, status: 'problem', fact, cause: 'config.json was written by hand or cut short', fix }
-}
-
-/** statusline.owner: with the status line On, settings.json's statusLine runs this release's script and managed settings set none. */
-export function statuslineCheck(inp: HealthInputs): HealthCheck {
-  const id = 'statusline.owner'
-  if (inp.values['status.enabled'] !== true) return { id, status: 'pass', fact: 'status line Off', cause: '', fix: '' }
-  if (managedStatusLine(inp.managed)) {
-    return { id, status: 'problem', fact: 'managed settings set statusLine', cause: 'managed settings run over settings.json', fix: 'ask the admin to drop it, or turn the status line Off' }
-  }
-  const current = parseObject(inp.settings)?.statusLine
-  const command = isObject(current) ? current.command : undefined
-  if (command === statusCommand(inp.root)) return { id, status: 'pass', fact: "deck's status line", cause: '', fix: '' }
-  const fix = "write deck's statusLine back into settings.json"
-  if (current === undefined) return { id, status: 'problem', fact: 'settings.json has no statusLine', cause: 'something removed it', fix }
-  if (isDeckCommand(command)) return { id, status: 'problem', fact: `statusLine runs another deck release: ${String(command)}`, cause: 'an update moved deck to a new folder', fix }
-  const foreign = typeof command === 'string' ? command : JSON.stringify(current)
-  return { id, status: 'problem', fact: `statusLine runs another command: ${foreign}`, cause: 'another tool set its own status line', fix: "replace it with deck's statusLine, or turn the status line Off" }
 }
 
 /** codemode.gate: the user flag turns Code Mode on, but auth and base URL settings can block it. */
@@ -183,6 +167,46 @@ export function leaderCheck(inp: HealthInputs): HealthCheck {
   return { id: 'keys.leader', status: 'pass', fact: `leader keys ${on ? 'On' : 'Off'} in keybindings.json`, cause: '', fix: '' }
 }
 
+/** A Claude id's family and version (major * 100 + minor); undefined for another id. */
+function modelVersion(id: string): { family: string; version: number } | undefined {
+  // A date after the version (claude-opus-4-20250514) is no minor.
+  const [, family, major, minor] = /claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?!\d)/.exec(id) ?? []
+  return family === undefined ? undefined : { family, version: Number(major) * 100 + Number(minor ?? 0) }
+}
+
+/** model.table: the model that answered the checking session's last request (undefined: none yet) is no newer than deck's table names for its family. */
+export function modelTableCheck(id: string | undefined): HealthCheck {
+  const used = id === undefined ? undefined : modelVersion(id)
+  const known = used === undefined || !Object.hasOwn(MODEL_IDS, used.family) ? undefined : modelVersion(MODEL_IDS[used.family]!)
+  if (used === undefined || known === undefined || used.version <= known.version) return { id: 'model.table', status: 'pass', fact: id ?? 'no request yet', cause: '', fix: '' }
+  return { id: 'model.table', status: 'problem', fact: `the model in use, ${id}, is newer than deck's model table (${MODEL_IDS[used.family]})`, cause: 'this deck release is older than the model, so its effort row sets another model', fix: 'update deck' }
+}
+
+/**
+ * model.prices: the price table has a row of its own for each model used this month, from spend-drift.txt
+ * (economy/spend-scan.py: `none <id>`, `older <id>`). A Claude model is a problem; another provider's with
+ * no price is info: deck cannot know each of them.
+ */
+export function modelPricesCheck(drift: string | undefined): HealthCheck {
+  const id = 'model.prices'
+  const found = [...(drift ?? '').matchAll(/^(none|older) ([A-Za-z0-9._:/@[\]-]{1,80})$/gm)].map(([, kind, model]) => ({ kind, model: model! }))
+  if (found.length === 0) return { id, status: 'pass', fact: 'no model this month lacks its price', cause: '', fix: '' }
+  const claude = found.some(one => one.model.includes('claude-'))
+  const named = (kind: string): string => {
+    const models = found.filter(one => one.kind === kind).map(one => one.model)
+    return models.slice(0, 3).join(', ') + (models.length > 3 ? ` +${models.length - 3}` : '')
+  }
+  const facts = [
+    named('none') === '' ? '' : `no price, counted as $0: ${named('none')}`,
+    named('older') === '' ? '' : `priced as an older model: ${named('older')}`,
+  ].filter(one => one !== '')
+  return {
+    id, status: claude ? 'problem' : 'info', fact: facts.join('; '),
+    cause: "deck's price table has no row for these models, so the spend line and the economy report are wrong for them",
+    fix: claude ? 'update deck' : 'none',
+  }
+}
+
 /** forced.rows: this session's forced and inert claude rows, as info; never a problem. */
 export async function forcedCheck($: EngineInterface): Promise<HealthCheck> {
   const line = await sessionWarnings($)
@@ -191,37 +215,18 @@ export async function forcedCheck($: EngineInterface): Promise<HealthCheck> {
 }
 
 /**
- * engine.patch: with Frame hold On, what the launch wrapper started for the checking session, from its
- * CLAUDE_DECK_FRAMEHOLD (stream, hold: <why>, stock: <why>, off). A patch that does not fit this Claude
- * Code build is a problem, so a release that breaks it shows, unless the key filter's output hold took its
- * place (CLAUDE_DECK_HOLD=1); a session the wrapper did not start has none.
+ * engine.patch: with Frame hold On, whether the launch wrapper started the checking session with the key
+ * filter's output hold (CLAUDE_DECK_HOLD=1), from its CLAUDE_DECK_FRAMEHOLD (on, off). A session the
+ * wrapper did not start has none.
  */
 export async function frameHoldCheck($: EngineInterface, values: DeckConfigValues): Promise<HealthCheck> {
   const id = 'engine.patch'
   if (values['layout.frameHold'] !== true) return { id, status: 'pass', fact: 'Frame hold Off', cause: '', fix: '' }
   const state = (await $.env.get('CLAUDE_DECK_FRAMEHOLD')) ?? ''
-  const why = state.replace(/^(hold|stock): /, '')
-  const next = 'none: the next session starts the patched claude'
-  if (state === 'stream') return { id, status: 'pass', fact: 'the frame hold and the streaming reply are patched', cause: '', fix: '' }
   if (state === '') return { id, status: 'info', fact: "the checking session started without this deck's launch wrapper (or with an older one)", cause: 'Frame hold needs the launch wrapper', fix: "start claude through deck's bin/claude" }
-  if (state.startsWith('stock: ') && (await $.env.get('CLAUDE_DECK_HOLD')) === '1') {
-    return { id, status: 'pass', fact: `the output hold stops the blink; the engine takes no patch: ${why}`, cause: '', fix: '' }
-  }
-  if (state === 'off') return { id, status: 'info', fact: 'Frame hold was Off when the checking session started', cause: 'the switch changed after the start', fix: next }
-  if (state === 'stock: another launch builds the engine') return { id, status: 'info', fact: `the checking session runs the stock claude: ${why}`, cause: 'sessions started together', fix: next }
-  if (state.startsWith('hold: ')) {
-    return { id, status: 'problem', fact: `the checking session holds the frame, the streaming reply is unpatched: ${why}`, cause: "deck's streaming patch does not fit this Claude Code build", fix: 'update deck: a release whose patch fits builds a new copy' }
-  }
-  if (state.startsWith('stock: cannot ')) {
-    return { id, status: 'problem', fact: `the checking session runs the stock claude: ${why}`, cause: 'the launch wrapper cannot read the claude binary or write its cache', fix: 'Frame hold needs GNU stat (Linux) and a writable ~/.cache/claude-deck/engine; then delete its *.failed' }
-  }
-  return {
-    id,
-    status: 'problem',
-    fact: `the checking session runs the stock claude: ${why}`,
-    cause: "deck's frame-hold patch does not fit this Claude Code build",
-    fix: 'update deck, or turn Frame hold Off; after a passing fault (a full disk), delete ~/.cache/claude-deck/engine/*.failed',
-  }
+  if (state === 'off') return { id, status: 'info', fact: 'Frame hold was Off when the checking session started', cause: 'the switch changed after the start', fix: 'none: the next session holds the output' }
+  if ((await $.env.get('CLAUDE_DECK_HOLD')) === '1') return { id, status: 'pass', fact: 'the output hold stops the blink', cause: '', fix: '' }
+  return { id, status: 'problem', fact: 'the checking session started without the output hold', cause: 'the output hold needs python3 on PATH and a terminal on stdin', fix: 'install python3, then start a new session' }
 }
 
 /** agents.models: md lines and agent files naming another model than an agents-tab row; a problem when an if-unset row is defeated, else info. */

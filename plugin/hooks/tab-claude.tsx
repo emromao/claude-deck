@@ -11,6 +11,7 @@ import { bypassDisabled, claudeCurrent, claudeRow, deckRow, envNumberInput, held
 import { readContextmon } from './contextmon-config'
 import { actionCell, pickCell } from './controls'
 import { forcedNote, inertNote, readLayers } from './forced'
+import type { DeckLayers } from './forced'
 import { fit, labelWidth } from './grid'
 import { logError } from './health-log'
 import { DECK_LIST } from './list'
@@ -73,27 +74,34 @@ function pressClaude($: EngineInterface, entry: DeckSetting, value: unknown): vo
   pressThen($, () => setClaude($, entry, value), text => (claudeProblem = text))
 }
 
+/** Runs one change of the agent rules, then redraws; its failure is logged and shows in the claude section's red row. */
+function pressRules($: EngineInterface, write: () => Promise<unknown>): void {
+  pressThen($, write, text => {
+    claudeProblem = text === '' ? '' : `the agent rules: ${text}`
+    if (text !== '') logError($, `deck: ${claudeProblem}`)
+  })
+}
+
 /**
  * Changes one agent type's rule in the rules' queue; a field emptied ('' or false) goes, so an emptied rule
  * stays as {}. A model press (`models`) then toasts the type's first md line or agent file naming another model.
  */
 function pressAgent($: EngineInterface, type: string, change: (rule: DeckAgentRule) => DeckAgentRule, models = false): void {
   let saved: Record<string, DeckAgentRule> = {}
-  updateRules($, rules => (saved = {
-    ...rules,
-    [type]: Object.fromEntries(Object.entries(change(ruleOf(rules, type))).filter(([, value]) => value !== '' && value !== false)),
-  }))
-    .then(async () => {
-      if (!models) return
-      const first = modelConflicts(saved, agentFiles(), await readInstructions($)).find(one => one.type === type)
-      if (first !== undefined) $.ui.toast(`deck: ${conflictLine(first)}`)
-    })
-    .catch((err: unknown) => logError($, `deck: the agent rules: ${err}`))
+  pressRules($, async () => {
+    await updateRules($, rules => (saved = {
+      ...rules,
+      [type]: Object.fromEntries(Object.entries(change(ruleOf(rules, type))).filter(([, value]) => value !== '' && value !== false)),
+    }))
+    if (!models) return
+    const first = modelConflicts(saved, agentFiles(), await readInstructions($)).find(one => one.type === type)
+    if (first !== undefined) $.ui.toast(`deck: ${conflictLine(first)}`)
+  })
 }
 
 /** Removes one agent type's rule in the rules' queue, and with it a row that has no other source. */
 function removeAgent($: EngineInterface, type: string): void {
-  updateRules($, rules => withoutRule(rules, type)).catch((err: unknown) => logError($, `deck: the agent rules: ${err}`))
+  pressRules($, () => updateRules($, rules => withoutRule(rules, type)))
 }
 
 // The economy tab's deck rows, each part under its heading, as drawClaudeRows draws the claude parts.
@@ -113,8 +121,9 @@ function drawParts(kit: Kit, rows: DeckPanelRow[], width: number): void {
 // it draws — the claude tab with the entries of its own parts, the economy tab with its
 // ECONOMY_PARTS entries, the agents tab with its AGENTS_PARTS ones. `own` (the economy tab's deck
 // rows) draws first, on one grid with the claude rows, the way the health tab's three cards share
-// one column; a `width` fixes the label column (the agents tab shares the agent table's).
-export async function drawClaudeRows($: EngineInterface, kit: Kit, entries: DeckSetting[], own?: DeckPanelRow[], width?: number): Promise<void> {
+// one column; a `width` fixes the label column (the agents tab shares the agent table's); `known`: the
+// settings layers when the caller read them for this drawing.
+export async function drawClaudeRows($: EngineInterface, kit: Kit, entries: DeckSetting[], own?: DeckPanelRow[], width?: number, known?: DeckLayers): Promise<void> {
   const { Button, Text, Input, body, config, gridRow, heading, problemRow, textCell, toggle, field, pick, optionRows } = kit
   const wanted = new Set(entries.map(one => one.key))
   // Read once per drawing; a settings file that cannot be read gets no control, as a bad one. The
@@ -122,7 +131,7 @@ export async function drawClaudeRows($: EngineInterface, kit: Kit, entries: Deck
   // user file mark a row they force, or one they make inert (forced.ts).
   const [rows, layers, styles, styleUsed, modeUsed, bypassOff, promptEnv, subagentEnv, pending, held, contextmon] = await Promise.all([
     $.config.list(),
-    readLayers($),
+    known ?? readLayers($),
     outputStyles($).catch(() => []),
     settingOverride($, ['outputStyle']).catch(() => undefined),
     settingOverride($, ['permissions', 'defaultMode']).catch(() => undefined),
@@ -157,7 +166,7 @@ export async function drawClaudeRows($: EngineInterface, kit: Kit, entries: Deck
   })
   const claudeWidth = width ?? labelWidth([...claudeViews.map(one => one.view.label), ...(own ?? []).map(one => one.label), CONTEXTMON_LABEL])
   // The contextmon row ends the Compaction part: a button that runs /contextmon, or the note that says why not.
-  const contextmonNote = contextmon.plugin === undefined ? ROW_NOTES.noContextmon : pluginSetOff(contextmon.plugin, settings) ? ROW_NOTES.contextmonOff : undefined
+  const contextmonNote = contextmon.plugin === undefined ? ROW_NOTES.noContextmon : pluginSetOff(contextmon.plugin, layers) ? ROW_NOTES.contextmonOff : undefined
   const contextmonRow = (): void => void body.push(
     gridRow('contextmon', CONTEXTMON_LABEL, claudeWidth,
       contextmonNote === undefined ? actionCell({ Button, Text }, 'open-contextmon', CONTEXTMON_BUTTON, CONTEXTMON_BUTTON.length, () => void openContextmon($)) : textCell('', claudeWidth),

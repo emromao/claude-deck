@@ -5,7 +5,7 @@
 export const TAB_GROUPS: readonly { group: 'Claude' | 'Ops' | 'Look'; tabs: readonly string[] }[] = [
   { group: 'Claude', tabs: ['home', 'claude', 'agents', 'economy', 'models', 'plugins'] },
   { group: 'Ops', tabs: ['hooks', 'tools', 'health'] },
-  { group: 'Look', tabs: ['layout', 'metrics', 'status'] },
+  { group: 'Look', tabs: ['layout'] },
 ]
 
 /** The rows to draw: every group's tabs the pane has, in group order; a section no group names lands in the last row. */

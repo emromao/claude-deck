@@ -21,12 +21,6 @@ export const OFF_BG = CLOSE_BG
 
 const ON_OFF = ['On', 'Off'] as const
 
-/** A toggle as drawn, `[ On | Off ]` (its brackets the terminal's): its width in a column sum. */
-// The text is the same either way; the state shows only in which word carries a colour.
-export function toggleText(_on: boolean, words: readonly [string, string] = ON_OFF): string {
-  return `[ ${words[0]} | ${words[1]} ]`
-}
-
 /** An on/off control: one press flips it; the active word on ON_BG (on) or OFF_BG (off), the rest on CONTROL_BG. */
 export function toggleCell(els: Els, key: string, on: boolean, onPress: () => void, words: readonly [string, string] = ON_OFF): RenderNode {
   const { Button, Text } = els

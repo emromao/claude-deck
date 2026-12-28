@@ -1,6 +1,6 @@
 # Run the prompt audit in a read-only Claude child and save the result for Doctor Prompt.
-# Version: 4
-# Last Changed: 2026-12-02 UTC
+# Version: 5
+# Last Changed: 2026-12-24 UTC
 from __future__ import annotations
 
 import json
@@ -196,9 +196,17 @@ def run(home: str, run_dir: str, model: str, effort: str, timeout: int = 1800) -
     primary = max(served, key=model_cost, default=model)
     now = datetime.now(timezone.utc)
     slug = re.sub(r"[^A-Za-z0-9]", "-", scope["root"])
-    folder = Path(scope["config"]) / "claude-deck" / "prompt-audit" / slug / now.strftime("%Y%m%d-%H%M%S")
+    parent, name = Path(scope["config"]) / "claude-deck" / "prompt-audit" / slug, now.strftime("%Y%m%d-%H%M%S")
+    folder, n = parent / name, 1
     try:
-        folder.mkdir(parents=True)
+        parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                folder.mkdir()
+                break
+            except FileExistsError:  # another audit of this root ended in the same second
+                n += 1
+                folder = parent / f"{name}-{n}"
         _write_atomic(folder / "manifest.json", {key: scope[key] for key in ("model", "files", "plugins")})
         _write_atomic(folder / "findings.json", {"at": now.isoformat(), "model": primary, "scope": keys,
                                                 "requested": {"model": model, "effort": effort},

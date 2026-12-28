@@ -23,6 +23,16 @@ mark_stopped() {
   printf '{"reason":"%s","timestamp":%s}\n' "$reason" "$(date +%s)" >"${STATE_DIR}/server-stopped"
 }
 
+# Only delete the ephemeral mktemp session dir under ${TMPDIR:-/tmp}; never a
+# path with "..", which could climb out of it.
+delete_temp_session() {
+  local tmp_root="${TMPDIR:-/tmp}"
+  tmp_root="${tmp_root%/}"
+  if [[ "$SESSION_DIR" != *..* && "$SESSION_DIR" == "$tmp_root"/brainstorm-* ]]; then
+    rm -rf -- "${SESSION_DIR:?}"
+  fi
+}
+
 read_expected_server_id() {
   [[ -f "$SERVER_ID_FILE" ]] || return 1
   local id
@@ -77,7 +87,9 @@ if [[ -f "$PID_FILE" ]]; then
   # point at an unrelated process after a reboot/PID wraparound.
   if ! is_brainstorm_server "$pid"; then
     rm -f "$PID_FILE" "$SERVER_ID_FILE"
-    mark_stopped "stale_pid"
+    # A server that ended by itself wrote its own reason.
+    [[ -f "${STATE_DIR}/server-stopped" ]] || mark_stopped "stale_pid"
+    delete_temp_session
     echo '{"status": "stale_pid"}'
     exit 0
   fi
@@ -109,13 +121,7 @@ if [[ -f "$PID_FILE" ]]; then
   rm -f "$PID_FILE" "$SERVER_ID_FILE" "${STATE_DIR}/server.log"
   mark_stopped "stop-server.sh"
 
-  # Only delete the ephemeral mktemp session dir under ${TMPDIR:-/tmp}; never a
-  # path with "..", which could climb out of it.
-  TMP_ROOT="${TMPDIR:-/tmp}"
-  TMP_ROOT="${TMP_ROOT%/}"
-  if [[ "$SESSION_DIR" != *..* && "$SESSION_DIR" == "$TMP_ROOT"/brainstorm-* ]]; then
-    rm -rf "$SESSION_DIR"
-  fi
+  delete_temp_session
 
   echo '{"status": "stopped"}'
 else

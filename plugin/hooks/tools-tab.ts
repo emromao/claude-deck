@@ -19,8 +19,8 @@ export const AUDIT_COMMAND = 'deck:claude-audit'
 export const CHANGELOG_COMMAND = 'deck:claude-changelog'
 export const STYLE_REPORT_COMMAND = 'deck:style-report'
 
-// A run dir's name; backup-<ts> dirs sit in the same parent and never count.
-const RUN_DIR = /^\d{8}-\d{6}$/
+// A run dir's name, with -<n> for a later run in the same second; backup-<ts> dirs sit in the same parent and never count.
+const RUN_DIR = /^\d{8}-\d{6}(?:-\d+)?$/
 
 /** Closes the panel, then runs the skill's slash command, a bare `plugin:skill` name with its operands in `args`; a refused run goes to the log and a toast (the panel is gone). */
 export async function runSkill($: EngineInterface, paneId: string, command: string, args = ''): Promise<void> {
@@ -35,7 +35,7 @@ export async function runSkill($: EngineInterface, paneId: string, command: stri
 /** One finished scan: its run dir's name and the summary.json proposals count. */
 export type LastScan = { name: string; count: number }
 
-/** The run-dir names, oldest first; the fixed-width name makes the name sort the time order. */
+/** The run-dir names, oldest first: the name sort is the time order. */
 export function runDirs(names: readonly string[]): string[] {
   return names.filter(one => RUN_DIR.test(one)).sort()
 }

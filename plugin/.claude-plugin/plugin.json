@@ -1,7 +1,8 @@
 {
   "name": "deck",
-  "version": "0.178.14",
-  "description": "Chat layout, status lines and a settings panel for Claude Code",
+  "version": "0.191.2",
+  "description": "Colors, Claude Code settings and sub-agent defaults in one settings panel",
+  "engines": { "claude-code": ">=2.1.352" },
   "types": "./types/index.d.ts",
   "outputStyles": "./output-styles"
 }

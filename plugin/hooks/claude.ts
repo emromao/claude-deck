@@ -4,11 +4,10 @@
 import type { ConfigRow, ConfigValue, EngineInterface } from 'claude-code'
 
 import type { DeckSetting } from '../types'
-import { claudeDir, configPath, nextChoice, saveSetting, saveSettingChange, storedValue } from './config'
+import { claudeDir, nextChoice, saveSetting } from './config'
 import { CONTEXTMON_NOTE, CONTEXTMON_OFF_NOTE } from './contextmon-config'
 import { cut, HINT_MAX } from './grid'
-import { inFileLock, mergeDeny, parseObject, readSettings, writeCacheTtl, writeDeny, writeEnv, writeEnvFlags, writeModelEffort, writePermissionMode, writeSetting } from './settings-file'
-import { writeWhole } from './run'
+import { inFileLock, mergeModelEffort, parseObject, readSettings, writeCacheTtl, writeDeny, writeEnv, writeEnvFlags, writeModelEffort, writePermissionMode, writeSetting, writeSettings } from './settings-file'
 import { ownedRow, storeHeld, storeValue } from './stored'
 
 // A row's note takes the panel's hint column, so each fits HINT_MAX (grid.test measures them).
@@ -47,12 +46,23 @@ const ENV_BOOL: Record<string, { on: string; off: string | undefined }> = {
   CLAUDE_CODE_MODEL_CAPABILITIES: { on: 'per_turn_effort', off: undefined },
 }
 
-// shortcut: ids hard-coded from the 2.1.321 alias map; update when Claude ships a new model
+// shortcut: ids hard-coded from the 2.1.354 alias map; update when Claude ships a new model (the health check model.table says so)
 export const MODEL_IDS: Readonly<Record<string, string>> = {
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5',
+  opus: 'claude-opus-5-6',
+  sonnet: 'claude-sonnet-5-6',
   haiku: 'claude-haiku-5-5',
   fable: 'claude-fable-5-2',
+}
+// The id before a MODEL_IDS one: an older Claude Code's alias still names it.
+const PREVIOUS_IDS: Readonly<Record<string, string>> = {
+  'claude-opus-5-6': 'claude-opus-5-5',
+  'claude-sonnet-5-6': 'claude-sonnet-5-5',
+}
+
+/** A model id, and for a MODEL_IDS one the id before it. */
+export function withPrevious(id: string): string[] {
+  const previous = PREVIOUS_IDS[id]
+  return previous === undefined ? [id] : [id, previous]
 }
 
 /** One claude row as the panel draws it: its value, its control, the choices a step goes through, a note ('' when none). */
@@ -77,39 +87,6 @@ export function denyOf(settings: Record<string, unknown> | undefined): string[] 
   const permissions = settings?.permissions
   const deny = typeof permissions === 'object' && permissions !== null ? (permissions as Record<string, unknown>).deny : undefined
   return Array.isArray(deny) ? deny.filter((one): one is string => typeof one === 'string') : []
-}
-
-// The rows deck wrote for the recursive delete row before its guard carried the rule alone.
-const RM_RF_ROWS = ['Bash(rm -rf:*)', 'Bash(rm -fr:*)'] as const
-const RM_RF_KEY = 'claude.deny.rmRf'
-
-/**
- * At start, the recursive delete value's first store: unset, it becomes true when the user or the managed deny
- * list holds a row of RM_RF_ROWS or on a fresh install (no deck config file yet), and false on an existing
- * install with neither row. The store lands only while the value is still unset, so another start's store
- * wins. While it is true, the user file's rows go (every other key and rule stays; the managed file is never
- * touched): the value is stored first, so a start that stops between the two writes leaves true and the next
- * one removes the rows. A user file that is no JSON object stores nothing.
- */
-export async function migrateRmRf($: EngineInterface, managed: Record<string, unknown> | undefined, existing?: boolean): Promise<void> {
-  existing ??= await $.fs.exists(await configPath($))
-  if ((await storedValue($, RM_RF_KEY)) === undefined) {
-    const user = parseObject((await readSettings($)).text)
-    if (user === undefined) return
-    const has = (deny: string[]): boolean => RM_RF_ROWS.some(rule => deny.includes(rule))
-    const on = has(denyOf(user)) || has(denyOf(managed)) || !existing
-    await saveSettingChange($, RM_RF_KEY, current => current ?? on)
-  }
-  if ((await storedValue($, RM_RF_KEY)) !== true) return
-  // Read before the lock: with no row left a start never waits on another session's lock.
-  const deny = denyOf(parseObject((await readSettings($)).text))
-  if (!RM_RF_ROWS.some(rule => deny.includes(rule))) return
-  await inFileLock($, async () => {
-    const { path, text } = await readSettings($)
-    if (!RM_RF_ROWS.some(rule => denyOf(parseObject(text)).includes(rule))) return
-    const merged = RM_RF_ROWS.reduce<string | undefined>((at, rule) => (at === undefined ? undefined : mergeDeny(at, rule, false)), text)
-    if (merged !== undefined) await writeWhole($, path, merged)
-  })
 }
 
 /** A deny row's rules: its target, then its aliases. */
@@ -166,12 +143,38 @@ function splitText(entry: DeckSetting, value: unknown): string | undefined {
   return value === undefined ? undefined : Array.isArray(value) ? value.join(entry.split) : String(value)
 }
 
-/** One model's `modelSettings.<id>.effortLevel` from the settings file; undefined when unset. */
-function modelEffortOf(settings: Record<string, unknown> | undefined, id: string): string | undefined {
+/** One model's own `modelSettings.<id>.effortLevel` from the settings file; undefined when unset. */
+function ownEffort(settings: Record<string, unknown> | undefined, id: string): string | undefined {
   const models = settings?.modelSettings
   const model = typeof models === 'object' && models !== null ? (models as Record<string, unknown>)[id] : undefined
   const value = typeof model === 'object' && model !== null ? (model as Record<string, unknown>).effortLevel : undefined
   return value === undefined ? undefined : String(value)
+}
+
+/** A model's effortLevel from the settings file: the id's own, else the one of the id before it; undefined when unset. */
+export function modelEffortOf(settings: Record<string, unknown> | undefined, id: string): string | undefined {
+  // shortcut: an engine that knows only the previous id saves its own /effort there, hidden behind the new id's level; read by engine version when users miss it.
+  return withPrevious(id).map(one => ownEffort(settings, one)).find(one => one !== undefined)
+}
+
+/** The settings text with each level only the previous id holds copied to the new id; undefined when there is none, or the text cannot be written back. */
+function carried(text: string | undefined): string | undefined {
+  let out = text
+  for (const id of Object.values(MODEL_IDS)) {
+    const settings = parseObject(out)
+    const level = ownEffort(settings, id) === undefined ? modelEffortOf(settings, id) : undefined
+    if (level === undefined) continue
+    out = mergeModelEffort(out, id, level)
+    // A merge of undefined would start a new file and drop every key.
+    if (out === undefined) return undefined
+  }
+  return out === text ? undefined : out
+}
+
+/** Session start: a level saved before MODEL_IDS moved to a new id goes to that id too, once; a file with none to copy takes no lock. */
+export async function carryEffort($: EngineInterface): Promise<void> {
+  if (carried((await readSettings($)).text) === undefined) return
+  await inFileLock($, mine => writeSettings($, mine, carried))
 }
 
 /** One env name's value as the effective env holds it: the managed file's when it sets it, else the user file's. */
@@ -526,7 +529,7 @@ async function applyClaude($: EngineInterface, entry: DeckSetting, value: unknow
     for (const rule of denyRules(entry)) await writeDeny($, rule, false)
     return
   }
-  if (entry.applies === 'modelEffort') return writeModelEffort($, target, value === null || value === NOT_SET ? undefined : (value as string))
+  if (entry.applies === 'modelEffort') return writeModelEffort($, withPrevious(target), value === null || value === NOT_SET ? undefined : (value as string))
   if (entry.applies === 'permissionMode') return writePermissionMode($, value === null || value === NOT_SET ? undefined : (value as string))
   if (entry.applies === 'cacheTtl') return writeCacheTtl($, target, entry.off, TTL_VALUE[value as string])
   if (entry.applies === 'envFlags') {

@@ -6,12 +6,12 @@
 // Pure checks first, then the layer reads through $, then the session toast and its watch.
 import type { EngineInterface } from 'claude-code'
 
-import { parseEnviron } from './applied'
 import { cacheHome, isObject } from './config'
 import { MODEL_IDS, sameJson } from './claude'
 import { cut, HINT_MAX } from './grid'
 import { logError } from './health-log'
 import { DECK_LIST } from './list'
+import { ownStartEnv } from './run'
 import { parseObject, readSettings } from './settings-file'
 import { ownPid } from './stored'
 import type { DeckSetting } from '../types'
@@ -23,8 +23,8 @@ type Layer = Record<string, unknown>
 
 /**
  * What a claude row's value comes from: the managed settings, the --settings, local and project layers and
- * the user file as objects (undefined: none, or unreadable), the start env (/proc/self/environ: the live
- * env already holds the settings' env), and the user file's modelSettings entry of the session's model.
+ * the user file as objects (undefined: none, or unreadable), the start env (ownStartEnv, SHELL_NAMES
+ * only: the live env already holds the settings' env), and the user file's modelSettings entry of the session's model.
  * `wrapper`: the launch wrapper's --settings file of this process (bin/claude), undefined when it
  * started without one.
  */
@@ -41,6 +41,10 @@ const INERT: readonly Scope[] = ['managed', 'flag', 'local', 'project', 'user', 
 // reads the flags saved on disk, so the telemetry names leave a flag row with effect.
 const SAVED_FLAGS = 'CLAUDE_CODE_GB_DISK_CACHE_WHEN_TELEMETRY_OFF'
 const TELEMETRY_OFF: readonly string[] = ['DISABLE_TELEMETRY', 'DO_NOT_TRACK', 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC']
+// Every start env name the checks below read: each row's own and the ones that make it inert.
+const SHELL_NAMES: readonly string[] = [
+  ...new Set([SAVED_FLAGS, ...DECK_LIST.flatMap(one => [...(one.applies === 'env' && one.target ? [one.target] : []), ...(one.targets ?? []), ...[one.requiresEnvAbsent ?? []].flat()])]),
+]
 // The settings keys a modelSettings.<model> entry of the user file holds over the top-level key.
 const MODEL_KEYS: readonly string[] = ['autoCompactWindow']
 
@@ -227,26 +231,34 @@ function modelEntry(user: Layer | undefined, model: string | undefined): Layer |
   return isObject(found) ? found : undefined
 }
 
-/** Every layer a row's value comes from, each file read once; a layer that cannot be read is none. */
-export async function readLayers($: EngineInterface): Promise<DeckLayers> {
+/** The settings files' layers and the --settings one, each read once; a layer that cannot be read is none. */
+export async function readFileLayers($: EngineInterface): Promise<Pick<DeckLayers, 'managed' | 'flag' | 'local' | 'project' | 'user'>> {
   const source = (one: 'flag' | 'local' | 'project'): Promise<Layer | undefined> =>
     $.settings.read({ source: one }).then(
       (read: unknown) => (isObject(read) ? read : undefined),
       () => undefined,
     )
-  const [managed, flag, local, project, shell, user, model, wrapper] = await Promise.all([
+  const [managed, flag, local, project, user] = await Promise.all([
     readManaged($),
     source('flag'),
     source('local'),
     source('project'),
-    $.fs.read('/proc/self/environ').then(parseEnviron, () => undefined),
     readSettings($)
       .then(read => parseObject(read.text))
       .catch(() => undefined),
+  ])
+  return { managed, flag, local, project, user }
+}
+
+/** Every layer a row's value comes from, each file read once; a layer that cannot be read is none. `shell`: the start env when the caller has it. */
+export async function readLayers($: EngineInterface, shell?: DeckLayers['shell']): Promise<DeckLayers> {
+  const [files, started, model, wrapper] = await Promise.all([
+    readFileLayers($),
+    shell ?? ownStartEnv($, SHELL_NAMES),
     $.session.model().catch(() => undefined),
     readWrapperFile($).catch(() => undefined),
   ])
-  return { managed, flag, local, project, shell, user, modelSettings: modelEntry(user, model), wrapper }
+  return { ...files, shell: started, modelSettings: modelEntry(files.user, model), wrapper }
 }
 
 /**
@@ -263,8 +275,7 @@ export async function readWrapperFile($: EngineInterface): Promise<Layer | undef
 type Warned = { forced: string[]; inert: string[] }
 
 /** The labels of the claude rows a scope forces and of the inert ones, in list order. */
-async function warnedRows($: EngineInterface): Promise<Warned> {
-  const layers = await readLayers($)
+function warnedRows(layers: DeckLayers): Warned {
   const rows = DECK_LIST.filter(one => one.section === 'claude')
   return {
     forced: rows.filter(one => forcedNote(one, layers) !== undefined).map(one => one.label),
@@ -280,7 +291,7 @@ function warningLine(rows: Warned): string | undefined {
 
 /** The line naming this session's forced and inert claude rows; undefined when there are none. */
 export async function sessionWarnings($: EngineInterface): Promise<string | undefined> {
-  return warningLine(await warnedRows($))
+  return warningLine(warnedRows(await readLayers($)))
 }
 
 // The rows this process toasted, as `forced:<label>` and `inert:<label>`: each one once.
@@ -289,9 +300,14 @@ const FORCED_MS = 10_000
 let watching = false
 let ticking = false
 
-/** One toast naming the forced and inert rows this process has not toasted yet; nothing when there are none. */
-export async function forcedTick($: EngineInterface): Promise<void> {
-  const rows = await warnedRows($)
+// The watch's start env: it never changes, so the first good read serves every later tick.
+const watched: Pick<DeckLayers, 'shell'> = {}
+
+/** One toast naming the forced and inert rows this process has not toasted yet; nothing when there are none. `memo` keeps the start env between ticks. */
+export async function forcedTick($: EngineInterface, memo: Pick<DeckLayers, 'shell'> = {}): Promise<void> {
+  const layers = await readLayers($, memo.shell)
+  memo.shell = layers.shell
+  const rows = warnedRows(layers)
   const fresh = { forced: rows.forced.filter(one => !toasted.has(`forced:${one}`)), inert: rows.inert.filter(one => !toasted.has(`inert:${one}`)) }
   for (const one of fresh.forced) toasted.add(`forced:${one}`)
   for (const one of fresh.inert) toasted.add(`inert:${one}`)
@@ -304,7 +320,7 @@ export function startForcedWatch($: EngineInterface): void {
   const tick = (): void => {
     if (ticking) return
     ticking = true
-    void forcedTick($)
+    void forcedTick($, watched)
       .catch(err => logError($, `deck: the forced rows: ${err}`))
       .finally(() => {
         ticking = false

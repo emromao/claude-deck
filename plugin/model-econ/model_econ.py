@@ -6,13 +6,11 @@
 # that hour is skipped unless --force. job.log's first line is
 # `ok <time> scanned=N graded=N ungraded=N tokens_today=N` or `error <time> <text>`;
 # a `grade batch: <state>` line follows it when the grader tried the Batches API.
-# --publish-copy only writes model-econ.publish.html from extract.json, without
-# the grade reasons (the claude.ai artifact's copy): no lock, no run, no job.log.
-# Version: 6
-# Last Changed: 2026-12-14 UTC
+# A full run that ends also stamps success.json, the last successes deck's health check reads.
+# Version: 9
+# Last Changed: 2026-12-24 UTC
 import argparse
 import fcntl
-import json
 import os
 import signal
 import socket
@@ -23,7 +21,7 @@ from pathlib import Path
 
 from extract import build_extract, write_extract
 from grade import batch_api, run_grades
-from page import render_page, write_page
+from page import write_page
 from scan import _load, scan, write_json
 
 ALARM_S = 1800  # the hard limit; tests set it lower
@@ -64,6 +62,24 @@ def _write_log(data: Path, lines: list) -> None:
         pass
 
 
+def grade_healthy(grades: dict) -> bool:
+    """Whether a grade step counts as a success. With the day's cap reached or nothing to grade it does: it ran.
+    An open or dropped batch has graded nothing yet, and a run where every call failed is the outage to report."""
+    batch = grades.get("batch", "")
+    unfinished = batch == "waiting" or batch.startswith("dropped ") or (batch.startswith("submitted ") and batch != "submitted 0")
+    all_failed = grades.get("graded", 0) == 0 and bool(grades.get("errors"))
+    return "skipped" not in grades and not unfinished and not all_failed
+
+
+def _stamp_success(data: Path, now: float, grades: dict) -> None:
+    """success.json: the last successful run and grade step in epoch ms; a failed write does not fail the job."""
+    path, ms = data / "success.json", int(now * 1000)
+    try:
+        write_json(path, {**_load(path), "job": ms, **({"grade": ms} if grade_healthy(grades) else {})})
+    except OSError:
+        pass
+
+
 def _run(args, now: float) -> "list | None":
     """The job.log lines of one run, or None when this hour's full run already ran."""
     state = _load(args.data / "state.json")
@@ -79,7 +95,7 @@ def _run(args, now: float) -> "list | None":
             if copy.is_dir():
                 scanned += scan(copy, args.data, copy.name[:-len("-projects")], state)["sessions_written"]
     if args.step in (None, "grade"):
-        grades = run_grades(args.data, host, now, state, args.key_command, batches=batch_api)
+        grades = run_grades(args.data, host, now, state, args.key_command, batches=batch_api, base_url=args.base_url)
     if args.step in (None, "extract"):
         extract = build_extract(args.data, now)
         write_extract(args.data, extract)
@@ -89,25 +105,12 @@ def _run(args, now: float) -> "list | None":
     if args.step is None:  # stamped only once the run ends: a run that throws is rerun this hour
         state["hour"] = hour
         write_json(args.data / "state.json", state)
+        _stamp_success(args.data, now, grades)
     if "skipped" in grades:
         lines.append(f"grade skipped: {grades['skipped']}")
     if "batch" in grades:
         lines.append(f"grade batch: {grades['batch']}".replace("\n", " "))
     return lines + grades.get("errors", [])
-
-
-def publish_copy(data: Path) -> int:
-    """model-econ.publish.html from extract.json with every reason dropped; 1 when there is no extract yet."""
-    try:
-        extract = json.loads((data / "extract.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        print(f"no extract.json to publish: {e}", file=sys.stderr)
-        return 1
-    path = data / "model-econ.publish.html"
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(render_page(extract, publish=True), encoding="utf-8")
-    os.replace(tmp, path)
-    return 0
 
 
 def main(argv: "list[str]") -> int:
@@ -117,10 +120,8 @@ def main(argv: "list[str]") -> int:
     p.add_argument("--step", choices=STEPS, help="run one step (default: all three)")
     p.add_argument("--force", action="store_true", help="run even when this hour's full run already ran")
     p.add_argument("--key-command", default="", help="a shell command that prints the grader's API key")
-    p.add_argument("--publish-copy", action="store_true", help="only write model-econ.publish.html, without grade reasons")
+    p.add_argument("--base-url", default="", help="the grader's API address (default: ANTHROPIC_BASE_URL, else api.anthropic.com)")
     args = p.parse_args(argv)
-    if args.publish_copy:
-        return publish_copy(args.data)
     args.data.mkdir(parents=True, exist_ok=True)
     with open(args.data / "job.lock", "a") as lock:
         try:

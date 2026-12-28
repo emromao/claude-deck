@@ -5,15 +5,15 @@ import { claudeDir, saveSetting, saveSettingChange } from './config'
 import { logError } from './health-log'
 import { KEY_SETS, keysOn, writeKeys } from './keybindings'
 import { readOrNone } from './run'
-import { writeLayout } from './statusline'
+import { writeHints } from './statusline'
 
 const KEY = 'select.leaderKeys'
 
 async function writeLeader($: EngineInterface, on: boolean): Promise<void> {
   const { keys, context } = KEY_SETS.leader!
   await writeKeys($, keys, context, on)
-  // A failed layout write only leaves the letters stale until the next one: logged, the press goes on.
-  await writeLayout($).catch((err: unknown) => logError($, `deck: the status line layout after the leader keys: ${err}`))
+  // A failed hints write only leaves the letters stale until the next one: logged, the press goes on.
+  await writeHints($).catch((err: unknown) => logError($, `deck: the status line hints after the leader keys: ${err}`))
 }
 
 /** The row's press: stores the value once the chords are written. */
@@ -34,7 +34,7 @@ async function upgradeLeader($: EngineInterface): Promise<void> {
 /**
  * The first start with no stored value turns the leader keys On, once; a stored On is upgraded in place.
  * The mark is stored after the writes, in a finally, so a failed write is logged once, not at every start;
- * and the config reload the mark starts writes the layout with the keys already in (stored first, it read them too early).
+ * and the config reload the mark starts writes the hints with the keys already in (stored first, it read them too early).
  */
 export async function applyLeaderFirstStart($: EngineInterface): Promise<void> {
   let stored: unknown

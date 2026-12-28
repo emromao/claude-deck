@@ -11,6 +11,7 @@ import type { EngineInterface } from 'claude-code'
 import { claudeDir, isObject } from './config'
 import { firstLine } from './grid'
 import { runAtRoot, writeWhole } from './run'
+import { parseObject } from './settings-file'
 import { runDirs } from './tools-tab'
 
 /** One entry of `claude agents --json`; every field is optional, the JSON is outside data. */
@@ -120,7 +121,7 @@ export type ErrorKind = { id: string; match: RegExp; cause: string; fix: string;
  *  row's hint shows `gateway` instead. Case-sensitive on purpose (a quoted `529` in docs must not
  *  count, and the texts are the products' own wording). */
 export const ERROR_KINDS: readonly ErrorKind[] = [
-  { id: 'gateway', match: /^claude-gateway:|\[13\d\d\]/, cause: 'a proxy gateway in front of the API refused the call or hit a limit', fix: 'dispatch the task again; a gateway with several accounts picks another', anchor: '' },
+  { id: 'gateway', match: /^[\w-]*gateway:/, cause: 'a proxy gateway in front of the API refused the call or hit a limit', fix: 'dispatch the task again; a gateway with several accounts picks another', anchor: '' },
   { id: 'overloaded', match: /529|Overloaded|is experiencing high load/, cause: 'the API is at capacity', fix: 'wait, then retry; status.claude.com', anchor: 'errors#api-error-repeated-529-overloaded-errors' },
   { id: 'server', match: /API Error: 5\d\d/, cause: 'an API server error', fix: 'retry; status.claude.com', anchor: 'errors#api-error-500-internal-server-error' },
   { id: 'midstream', match: /mid-response|may be incomplete|Response stalled mid-stream/, cause: 'the stream broke after part of the answer', fix: 'check the answer, ask again for the rest', anchor: 'errors#the-response-above-may-be-incomplete' },
@@ -179,8 +180,11 @@ export function countErrors(lines: readonly string[]): Record<string, number> {
 /** One row the Errors card draws: its key, grid label, count and dim hint. */
 export type ErrorRow = { key: string; label: string; cell: string; hint: string }
 
-/** One errors read: the kinds' counts (`capped`: of the lines read before the output cap), or why the scan could not run. */
-export type ErrorsRead = { counts: Record<string, number>; capped?: boolean } | { error: string }
+/** One errors read: the kinds' counts (`capped`: of the lines read before the output cap or, with `since`, the time limit, which counted all errors from that ISO time on), or why the scan could not run. */
+export type ErrorsRead = { counts: Record<string, number>; capped?: boolean; since?: string } | { error: string }
+
+/** What a read stopped at the time limit covers. */
+export const coveredText = (since: string): string => `stopped at 15 s: covers ${since.slice(0, 10)} ${since.slice(11, 16)} UTC to now`
 
 /** The card's rows for one read: one row per kind with a count (ended, retry, then the table; the
  *  gateway kind draws last under its `gw:` prefix, its hint ends `gateway` where the others end
@@ -188,7 +192,7 @@ export type ErrorsRead = { counts: Record<string, number>; capped?: boolean } | 
  *  scan is one `not read` row. */
 export function errorRows(read: ErrorsRead): ErrorRow[] {
   if ('error' in read) return [{ key: 'health-errors', label: 'Errors', cell: 'not read', hint: read.error }]
-  const capped = read.capped === true ? [{ key: 'health-errors-capped', label: 'Errors', cell: 'capped', hint: 'output over the cap: the counts cover the lines read' }] : []
+  const capped = read.capped === true ? [{ key: 'health-errors-capped', label: 'Errors', cell: 'capped', hint: read.since === undefined ? 'output over the cap: the counts cover the lines read' : coveredText(read.since) }] : []
   const rows: ErrorRow[] = []
   for (const kind of [...ERROR_ROW_KINDS, ...ERROR_KINDS]) {
     const count = read.counts[kind.id]
@@ -339,15 +343,8 @@ function cacheText(dir: string, $: EngineInterface): Promise<{ at: number; text:
     .read(`${dir}/claude-deck/doctor.json`)
     .catch(() => undefined)
     .then(text => {
-      if (text === undefined) return undefined
-      try {
-        const one: unknown = JSON.parse(text)
-        return typeof one === 'object' && one !== null && !Array.isArray(one) && typeof (one as Record<string, unknown>).at === 'number' && typeof (one as Record<string, unknown>).text === 'string'
-          ? { at: (one as { at: number }).at, text: (one as { text: string }).text }
-          : undefined
-      } catch {
-        return undefined
-      }
+      const one = parseObject(text)
+      return typeof one?.at === 'number' && typeof one.text === 'string' ? { at: one.at, text: one.text } : undefined
     })
 }
 

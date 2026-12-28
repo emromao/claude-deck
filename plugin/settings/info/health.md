@@ -5,8 +5,8 @@ WHAT   Count failed tool results that report a proxy gateway error.
 WHY    A proxy gateway in front of the API refused the call or hit a limit.
        With no such gateway, the count stays 0.
 
-HOW    The scan reads transcripts modified within 7 days.
-       It matches text starting with claude-gateway: or containing a [13xx] code.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
+       It matches text that starts with a gateway name and a colon, as in my-gateway:.
        Dispatch the task again; a gateway with several accounts picks another.
 
 ## health-error-overloaded
@@ -14,7 +14,7 @@ WHAT   Count failed tool results that report API overload.
 
 WHY    The API is at capacity.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches 529, Overloaded, or is experiencing high load.
        Wait, then retry; check status.claude.com.
 
@@ -23,7 +23,7 @@ WHAT   Count failed tool results that report an API server error.
 
 WHY    The API server returned a 5xx error.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches API Error: followed by a 5xx code.
        Retry the request; check status.claude.com.
        An overload match counts as overloaded, not here.
@@ -33,7 +33,7 @@ WHAT   Count failed tool results that report an interrupted response stream.
 
 WHY    The stream stopped after part of the answer arrived.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches mid-response, may be incomplete, or Response stalled mid-stream.
        Check the answer, then ask Claude for the missing part.
 
@@ -42,7 +42,7 @@ WHAT   Count failed tool results that report an API timeout.
 
 WHY    The API supplied no data within the allowed time.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches Request timed out, No response from API, or Stream idle timeout.
        Check the network or proxy.
 
@@ -51,7 +51,7 @@ WHAT   Count failed tool results that report exhausted disk space or quota.
 
 WHY    The disk or temporary filesystem is full.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches ENOSPC, EDQUOT, or disk is full.
        Free space or increase the available quota.
 
@@ -60,7 +60,7 @@ WHAT   Count failed tool results that report a full context window.
 
 WHY    The prompt exceeds the available context.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches Prompt is too long or Context limit reached.
        Use /compact to shorten the context, or /clear to start fresh.
 
@@ -69,7 +69,7 @@ WHAT   Count failed tool results that report a plan usage limit.
 
 WHY    A session, weekly, Opus or Sonnet allowance is exhausted.
 
-HOW    The scan reads transcripts modified within 7 days.
+HOW    The scan reads transcripts changed within 7 days, newest first, 15 s at most.
        It matches usage-limit messages for those 4 allowances.
        Wait for the usage reset.
 

@@ -17,40 +17,40 @@ Modes (argv[1]), the hook's JSON (session_id, cwd) on stdin:
           passes); all else passes.
           Once no live primary is left in the main checkout (a registered session seen in a
           linked worktree no longer counts there), the secondary registered first takes it
-          over; the later secondaries stay blocked.
-  stop    Stop: the heartbeat (a session is live while it was seen under LIVE_S ago).
+          over; the later secondaries stay blocked. A subagent (agent_id) in a linked worktree
+          does not move its session there.
+  stop    Stop: the heartbeat. A session is live while its claude process runs; one with no
+          known process (no /proc), while it was seen under LIVE_S ago.
   end     SessionEnd: deregister (from the main checkout or a linked worktree alike).
-  status  deck's own call at start: takes a role as start does (so the two agree whichever
-          runs first) and prints it, `primary` or `secondary`; nothing outside a checkout.
+  status  deck's own call at start: prints the session's role, `primary` or `secondary`, or
+          the one it would get; a secondary gets a second line, the session that holds the
+          checkout. Registers nothing; nothing outside a checkout.
 
 State: ~/.claude/claude-deck/sessions/<sha1 of the git common dir>/: sessions.json (the
-registry, written under a mkdir lock with stale-steal) and seen/<session> heartbeats.
+registry, written under a kernel lock on that folder) and seen/<session> heartbeats.
 Fails open: an error, a bad payload, no git, no repo or a run past BUDGET_S exits 0 with no output.
 Opt-out: CC_NO_ISOLATION=1 makes the session a primary. Standard library only.
 """
-# Version: 12
-# Last Changed: 2026-12-08 UTC
+# Version: 15
+# Last Changed: 2026-12-25 UTC
 
-import hashlib
+# The gate runs on every Bash and edit call: a module only some runs need is imported where it is used.
 import json
 import os
-import random
 import re
 import subprocess
 import sys
 import time
 
-try:
-    import git_calls  # beside this file: the script's own folder is on sys.path
-except ImportError:  # an install moved the plugin dir away mid-run: run() fails open
-    git_calls = None
-
-# seconds: a heartbeat newer than this is a live session. The heartbeat moves only at Stop and
-# PreToolUse, so an idle primary (its person reading) must keep its role for long; SessionEnd
-# deregisters a clean exit at once.
+# seconds: a heartbeat newer than this is a live session, for an entry with no known process.
+# The heartbeat moves only at Stop and PreToolUse, so an idle primary (its person reading) must
+# keep its role for long; SessionEnd deregisters a clean exit at once.
 LIVE_S = 7200.0
+TOUCH_S = 60.0  # seconds: a younger heartbeat is not written again
 LOCK_WAIT_S = 5.0   # seconds to wait for the registry lock
-LOCK_STALE_S = 30.0  # seconds: an older lock dir is a killed session's, taken over
+LOCK_STALE_S = 30.0  # seconds: an older deck's lock dir past this is a killed session's, taken over
+LOCK_DIR_MODE = 0o1700  # the sticky bit marks a lock dir whose owner holds the kernel lock
+NAME_MAX = 60  # characters of another session's title in a message
 GIT_TIMEOUT_S = 5   # seconds for one git call
 BUDGET_S = 12.0  # seconds for one run, under the 15 s hook timeout in hooks.json
 _deadline = float("inf")
@@ -69,6 +69,9 @@ def mutating_git(command, cwd=None, top=None):
     """True when the command runs a tree-changing git however it is written (quotes, global
     options before the verb, `bash -c`); text in a here-doc body or a quoted string is data.
     With the checkout's `top`, a call aimed only at paths outside it does not count."""
+    # Beside this file: the script's own folder is on sys.path. When an install moved the plugin
+    # dir away mid-run, the ImportError reaches run(), which fails open.
+    import git_calls
     # A GIT_* variable set anywhere (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*) can aim git back in.
     top = None if GIT_ENV.search(command) else top
     return any(verb in GIT_VERBS and not (verb == "stash" and after and after[0] in STASH_READ_ONLY)
@@ -153,7 +156,7 @@ def listed_worktrees(top):
             if line.startswith("worktree ")}
 
 SECONDARY_MSG = (
-    "[Shared checkout] Another Claude Code session is already working in this git checkout.\n"
+    "[Shared checkout] Another Claude Code session{who} is already working in this git checkout.\n"
     "Its edits and commits would clash with yours, so before any edit or git command: call\n"
     "the EnterWorktree tool first, then do the user's task in that worktree.\n"
     "Until your working directory is a worktree, edits and git add/commit/checkout/switch/\n"
@@ -162,7 +165,7 @@ SECONDARY_MSG = (
 )
 
 DENY_MSG = (
-    "[Shared checkout] Blocked: another session works in this checkout and yours is still in\n"
+    "[Shared checkout] Blocked: another session{who} works in this checkout and yours is still in\n"
     "it. Call the EnterWorktree tool first, then retry there. (Opt-out: CC_NO_ISOLATION=1 and\n"
     "a restart.)\n"
 )
@@ -200,10 +203,14 @@ def toplevel(cwd):
     return os.path.realpath(top) if top else None
 
 
+def config_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ.get("HOME", ""), ".claude")
+
+
 def state_dir(common):
+    import hashlib
     digest = hashlib.sha1(common.encode()).hexdigest()
-    config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ.get("HOME", ""), ".claude")
-    return os.path.join(config, "claude-deck", "sessions", digest)
+    return os.path.join(config_dir(), "claude-deck", "sessions", digest)
 
 
 def seen_path(state, sid):
@@ -211,6 +218,11 @@ def seen_path(state, sid):
 
 
 def touch(state, sid):
+    try:
+        if 0 <= time.time() - os.path.getmtime(seen_path(state, sid)) < TOUCH_S:
+            return
+    except OSError:
+        pass
     try:
         os.makedirs(os.path.join(state, "seen"), exist_ok=True)
         with open(seen_path(state, sid), "w") as fh:
@@ -226,36 +238,153 @@ def live(path):
         return False
 
 
-def acquire(lock):
-    until = min(time.monotonic() + LOCK_WAIT_S, _deadline)
-    while time.monotonic() < until:
+def pid_space():
+    """The pid namespace of this run, or None without /proc: a pid says nothing in another one."""
+    try:
+        return os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return None
+
+
+def start_time(pid):
+    """The /proc start time of the process `pid`, as text; None when there is none."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            stat = fh.read()
+    except OSError:
+        return None
+    rest = stat[stat.rfind(")") + 1:].split()  # comm may hold spaces and parens
+    return rest[19] if len(rest) > 19 else None  # rest[0] is field 3, so field 22 is rest[19]
+
+
+def claude_process(sid):
+    """The registry fields of the running claude that holds session `sid`, as Claude Code's own
+    <claude dir>/sessions/<pid>.json names it (this hook's parents are shells); {} when none does."""
+    space = pid_space()
+    folder = os.path.join(config_dir(), "sessions")
+    try:
+        names = os.listdir(folder) if space else []
+    except OSError:
+        return {}
+    for name in names:
+        pid, ext = os.path.splitext(name)
+        if ext != ".json" or not pid.isdecimal():
+            continue
         try:
-            os.mkdir(lock)
-            return True
-        except FileExistsError:
+            with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("sessionId") != sid:
+            continue
+        start = start_time(pid)
+        # A crashed claude leaves its file: procStart tells its pid from a reused one.
+        if start and str(data.get("procStart") or start) == start:
+            return {"pid": int(pid), "pid_start": start, "pid_ns": space}
+    return {}
+
+
+def holder(data, sid):
+    """The (session id, entry) that keeps `sid` a secondary: another primary, else the secondary
+    registered first; None when there is none."""
+    others = [(other, entry) for other, entry in data.items() if other != sid and isinstance(entry, dict)
+              and entry.get("role") in ("primary", "secondary")]
+    return min(others, key=lambda one: (one[1]["role"] != "primary", one[1].get("started_at", 0), one[0]), default=None)
+
+
+def who(data, sid):
+    """The session that holds the checkout as `"<name>", started <local time>`, for a person to find
+    its tab; the name only when Claude Code's own file of its process has one."""
+    held = holder(data, sid)
+    if held is None:
+        return ""
+    other, entry = held
+    record = {}
+    if running(entry):
+        try:
+            with open(os.path.join(config_dir(), "sessions", f"{entry['pid']}.json"), encoding="utf-8") as fh:
+                read = json.load(fh)
+            record = read if isinstance(read, dict) and read.get("sessionId") == other else {}
+        except (OSError, ValueError):
+            pass
+    # A title is free text from another session: one short line, no quote that ends it early.
+    name = record.get("name")
+    name = " ".join(re.sub(r'[^\w\s.,:;/()#+&\'-]', " ", name).split())[:NAME_MAX].strip() if isinstance(name, str) else ""
+    began_ms = record.get("startedAt")
+    began = began_ms / 1000 if isinstance(began_ms, (int, float)) else entry.get("started_at")
+    try:
+        then = time.localtime(began)
+        when = "started " + time.strftime("%H:%M" if then[:3] == time.localtime()[:3] else "%Y-%m-%d %H:%M", then)
+    except (TypeError, ValueError, OverflowError, OSError):
+        when = ""
+    return ", ".join(part for part in (f'"{name}"' if name else "", when) if part)
+
+
+def named(message, data, sid):
+    """`message` with the session that holds the checkout in its {who}."""
+    text = who(data, sid)
+    return message.replace("{who}", f" ({text})" if text else "")
+
+
+def running(entry):
+    """True or False for the claude process an entry names; None when it names none that can be
+    checked here (an older deck's entry, no /proc, another pid namespace)."""
+    if not isinstance(entry, dict) or not entry.get("pid") or entry.get("pid_ns") != pid_space():
+        return None
+    return start_time(entry["pid"]) == entry.get("pid_start")
+
+
+def acquire(lock):
+    """An open fd that holds the registry lock, or None when the wait ran out or the state dir is
+    not usable. The lock is the kernel's, on the state dir: it ends with its process, so nothing is
+    ever stolen from a live one. The dir `lock` is taken too, for a deck before 0.190.1 that still
+    runs in another session and knows only that one."""
+    import fcntl
+    until = min(time.monotonic() + LOCK_WAIT_S, _deadline)
+    try:
+        fd = os.open(os.path.dirname(lock), os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        while time.monotonic() < until:
             try:
-                seen = os.stat(lock)
-                if time.time() - seen.st_mtime > LOCK_STALE_S:
-                    # Steal by rename, then check that the dir moved is the stale one: another
-                    # session may have stolen it and taken a fresh lock between the check and
-                    # the rename. Then its lock goes back (when the name is still free) and
-                    # this round takes nothing.
-                    stolen = f"{lock}.{os.getpid()}.{random.randrange(1 << 30)}"
-                    now = os.stat(lock)  # re-stat just before the rename: a changed lock is not the stale one
-                    if (now.st_ino, now.st_mtime_ns) == (seen.st_ino, seen.st_mtime_ns):
-                        os.rename(lock, stolen)
-                        moved = os.stat(stolen)
-                        if moved.st_ino == seen.st_ino and time.time() - moved.st_mtime > LOCK_STALE_S:
-                            os.rmdir(stolen)
-                            continue
-                        if not os.path.lexists(lock):
-                            os.rename(stolen, lock)
-            except OSError:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if take_dir(lock):
+                    return fd
+            except BlockingIOError:
                 pass
             time.sleep(max(0, min(0.05, until - time.monotonic())))
-        except OSError:
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def take_dir(lock):
+    """True when the lock dir is this run's, which holds the kernel lock. A dir with the sticky bit
+    is from a run that held the kernel lock too, so its owner is gone; one without it is an older
+    deck's, gone once it is stale. Such a dir is taken over through its own fd, never by its name:
+    another session's fresh dir can have the name by then."""
+    try:
+        os.mkdir(lock, LOCK_DIR_MODE)
+        return True
+    except FileExistsError:
+        pass
+    try:
+        held = os.open(lock, os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return False
+    try:
+        was = os.fstat(held)
+        if not was.st_mode & 0o1000 and time.time() - was.st_mtime <= LOCK_STALE_S:
             return False
-    return False
+        os.fchmod(held, LOCK_DIR_MODE)
+        os.utime(held)  # fresh again: an older deck waits for it
+        return os.stat(lock).st_ino == was.st_ino
+    except FileNotFoundError:
+        return False
+    finally:
+        os.close(held)
 
 
 def load(state):
@@ -268,6 +397,7 @@ def load(state):
 
 
 def save(state, data):
+    import random
     path = os.path.join(state, "sessions.json")
     tmp = f"{path}.{os.getpid()}.{random.randrange(1 << 30)}.tmp"  # a writer of its own, never a shared name
     try:
@@ -280,11 +410,17 @@ def save(state, data):
         return False
 
 
-def prune(state, data):
-    """Drops the registry's entries without a live heartbeat, and the stale heartbeat files."""
+def drop_gone(state, data):
+    """Drops the entries whose process is gone; one with no known process, without a live heartbeat."""
     for sid in list(data):
-        if not live(seen_path(state, sid)):
+        alive = running(data[sid])
+        if not (live(seen_path(state, sid)) if alive is None else alive):
             data.pop(sid)
+
+
+def prune(state, data):
+    """Drops the registry's gone entries, and the stale heartbeat files."""
+    drop_gone(state, data)
     seen = os.path.join(state, "seen")
     try:
         names = os.listdir(seen)
@@ -303,7 +439,8 @@ def locked(state, change):
     A lock wait that runs out decides nothing: the registry is left as it is and None comes
     back, which every caller reads as allow with no output."""
     lock = os.path.join(state, "sessions.lock")
-    if not acquire(lock):
+    fd = acquire(lock)
+    if fd is None:
         print(f"[Shared checkout] registry lock not taken (a {LOCK_WAIT_S:g} s wait ran out, or the state dir is not usable); no decision",
               file=sys.stderr)
         return None
@@ -319,20 +456,36 @@ def locked(state, change):
             os.rmdir(lock)
         except OSError:
             pass
+        os.close(fd)
+
+
+def role_of(data, sid):
+    """The role `sid` holds in the main checkout, else the one it would get: secondary while
+    another primary is live."""
+    if os.environ.get("CC_NO_ISOLATION") == "1":
+        return "primary"
+    held = data.get(sid)
+    if isinstance(held, dict) and held.get("role") in ("primary", "secondary"):
+        return held["role"]
+    occupied = any(isinstance(entry, dict) and entry.get("role") == "primary" and other != sid
+                   for other, entry in data.items())
+    return "secondary" if occupied else "primary"
 
 
 def assign(state, sid):
-    """The session's role: the one it holds, else secondary while another primary is live."""
+    """Registers the session with its role and its claude process, and returns the role."""
+    process = claude_process(sid)
+
     def change(data):
+        for other, entry in list(data.items()):
+            # A claude holds 1 session: the id it had before (a /clear with no SessionEnd) is over.
+            if process and other != sid and isinstance(entry, dict) and process.items() <= entry.items():
+                data.pop(other)
+        role = role_of(data, sid)
         held = data.get(sid)
-        if isinstance(held, dict) and held.get("role") in ("primary", "secondary") \
-                and os.environ.get("CC_NO_ISOLATION") != "1":
-            return held["role"]
-        occupied = os.environ.get("CC_NO_ISOLATION") != "1" and any(
-            isinstance(entry, dict) and entry.get("role") == "primary" and other != sid
-            for other, entry in data.items())
-        role = "secondary" if occupied else "primary"
-        data[sid] = {"role": role, "started_at": int(time.time())}
+        if not isinstance(held, dict) or held.get("role") != role:
+            held = {"role": role, "started_at": int(time.time())}
+        data[sid] = {**held, **process}
         return role
     touch(state, sid)
     return locked(state, change)
@@ -353,7 +506,7 @@ def promote(state, sid):
                 return False
             if entry.get("role") == "secondary" and (entry.get("started_at", 0), other) < (started, sid):
                 return False
-        data[sid] = {"role": "primary", "started_at": int(time.time())}
+        data[sid] = {**(mine if isinstance(mine, dict) else {}), "role": "primary", "started_at": int(time.time())}
         return True
     return locked(state, change)
 
@@ -408,14 +561,17 @@ def modes(mode, payload):
         if mode in ("gate", "stop"):
             # The heartbeat keeps a registered session's entry until it is back or ends.
             touch(state, sid)
-        if mode == "gate":
+        # A subagent has its session's id: its own worktree says nothing about where that one works.
+        if mode == "gate" and not payload.get("agent_id"):
             mark(state, sid, ("primary", "secondary"), "worktree")
         return 0, "", ""
-    if mode in ("start", "status"):
-        role = assign(state, sid)
-        if mode == "status":
-            return 0, role or "", ""  # no decision from a timed-out lock prints nothing
-        return 0, SECONDARY_MSG if role == "secondary" else "", ""
+    if mode == "status":
+        data = load(state)
+        drop_gone(state, data)
+        role = role_of(data, sid)
+        return 0, f"{role}\n{who(data, sid)}" if role == "secondary" else role, ""
+    if mode == "start":
+        return 0, named(SECONDARY_MSG, load(state), sid) if assign(state, sid) == "secondary" else "", ""
     if mode == "stop":
         touch(state, sid)
     elif mode == "gate":
@@ -433,7 +589,7 @@ def modes(mode, payload):
         if (edit or (tool == "Bash" and isinstance(command, str)
                      and mutating_git(command) and mutating_git(command, cwd, toplevel(cwd)))) \
                 and promote(state, sid) is False:
-            return 2, "", DENY_MSG
+            return 2, "", named(DENY_MSG, load(state), sid)
     return 0, "", ""
 
 

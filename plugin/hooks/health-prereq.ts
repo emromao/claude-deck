@@ -1,4 +1,4 @@
-// The health checks of what deck needs around it (bash, python3, grep -P and /proc) and of its own logs (recent errors, log sizes, hook exits). Each process run is capped at
+// The health checks of what deck needs around it (python3, grep -P and /proc) and of its own logs (recent errors, log sizes, hook exits). Each process run is capped at
 // 5 s, and a run that rejects (no such command, or the cap passed) counts as missing.
 import type { EngineInterface } from 'claude-code'
 
@@ -15,7 +15,7 @@ export const PYTHON_HOOKS = ['sharedCheckout', 'updateCheck', 'modelNotes', 'syn
 
 const RUN_MS = 5000
 const MIB = 1_048_576
-const HEALTH_LOGS: readonly string[] = ['errors.jsonl', 'hook-exits.jsonl']
+const HEALTH_LOGS: readonly string[] = ['errors.jsonl', 'hook-exits.jsonl', 'unread-commands.jsonl']
 const EXIT_CAUSES: Record<number, string> = { 127: '127: python3 not found', 1: '1: the script crashed' }
 
 type Run = { exitCode: number; stdout: string; stderr: string }
@@ -37,17 +37,6 @@ function objects(text: string): Record<string, unknown>[] {
       return []
     }
   })
-}
-
-/** prereq.bash: the status line's bash is 4.3 or newer, as statusline.sh's guard; Off, nothing runs. */
-export async function bashCheck($: EngineInterface, values: DeckConfigValues): Promise<HealthCheck> {
-  const id = 'prereq.bash'
-  if (values['status.enabled'] !== true) return pass(id, 'status line Off')
-  const ran = await run($, ['bash', '-c', 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'])
-  const version = ran?.exitCode === 0 ? /^(\d+)\.(\d+)$/.exec(ran.stdout.trim()) : null
-  if (version !== null && Number(version[1]) * 1000 + Number(version[2]) >= 4003) return pass(id, `bash ${version[0]}`)
-  const fact = version === null ? 'bash not found' : `bash ${version[0]}`
-  return { id, status: 'problem', fact, cause: 'the status line needs bash 4.3 or newer', fix: 'macOS: brew install bash' }
 }
 
 /** prereq.python: python3 is 3.8 or newer while a Python hook is On; none On, nothing runs. */

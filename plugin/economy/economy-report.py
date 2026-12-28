@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Read-only economy data. Transcript text stays inside the pass, never in the JSON.
-# Version: 25
-# Last Changed: 2026-12-10 UTC
+# Version: 27
+# Last Changed: 2026-12-24 UTC
 import argparse
 import collections
 import datetime
@@ -30,12 +30,9 @@ keepalive_report = module("keepalive_report", HERE / "keepalive_report.py")
 start_banner = module("econ_start_banner", HERE.parent / "hooks" / "start-banner.py")
 prices = engine.prices
 REGISTRY = feature_report.REGISTRY
-_price = prices.price_row("claude-opus-5-5")
-WRITE_5M, WRITE_1H = (_price[i] / _price[1] for i in (3, 4))
-PRICES = {name: {"input": row[1], "output": row[2], "read": row[5] / row[1]}
-          for name in ("opus", "sonnet", "haiku") for row in [prices.price_row("claude-" + name + "-5-5")]}
 RATIO_MIN_PAIRS = 50  # Smaller samples vary too much with tool mix.
 RATIO_FALLBACK = 3.0  # Conservative fallback when clean tool-result pairs are scarce.
+GAP_WARN_PCT = 5  # A larger gap to Claude Code's own cost means a missing price or uncounted tokens, not rounding.
 LOG_CAP = 5000  # The hook retains this many lines, not a complete event history.
 
 
@@ -232,6 +229,7 @@ def start_context(config_dir, cwd):
 
 
 def build(projects, logs, days, cwd=None):
+    started = time.monotonic()
     config_dir = pathlib.Path(logs).parent.parent
     try:
         start_rows, start_block = start_context(config_dir, cwd or os.getcwd())
@@ -298,7 +296,12 @@ def build(projects, logs, days, cwd=None):
     summary = [f"{days} days: {cost}, {tokens:,} tokens, {len(session_rows)} sessions",
                (f"Saving at API list price: measured ${totals['measured']:.2f}, {savings_tokens['measured']:,.0f} tokens; "
                 f"estimated ${totals['estimated']:.2f}, {savings_tokens['estimated']:,.0f} tokens")]
+    if (reconciliation["gap_pct"] or 0) > GAP_WARN_PCT:
+        side = "below" if reconciliation["report_cost"] < reconciliation["claude_cost"] else "above"
+        summary.append(f"Warning: this report's cost is {reconciliation['gap_pct']:.1f}% {side} Claude Code's own for the same sessions "
+                       f"(over {GAP_WARN_PCT}%): a price can be wrong, or calls not counted; see Report accuracy")
     return {"summary": summary, "data": {
+        "elapsed_s": round(time.monotonic() - started, 1),
         "days": days, "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "tz": str(datetime.datetime.now().astimezone().tzinfo), "usd_basis": "API list price",
         "prices": {model: list(prices.price_row(model)[1:]) for model in sorted(models) if prices.price_row(model)},

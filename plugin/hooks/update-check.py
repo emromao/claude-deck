@@ -6,19 +6,22 @@ installed_plugins.json and prints {"systemMessage": ...} when a plugin has anoth
 a missing cache or one older than 24 h starts `refresh` detached, without waiting. A cached entry
 whose marketplace is no github/git repo now (it became a directory) is not shown.
 `refresh` runs `git fetch --depth 1` once per github/git marketplace (and per plugin repo a
-marketplace entry points to), reads the available version and rewrites the cache.
+marketplace entry points to), reads the available version and rewrites the cache. It then packs
+the fetched repos again and removes the ones no marketplace names.
 
 Never fails the hook: any error exits 0 with no stdout. Runs only while the deck panel's
 hooks switch is On (when-on.sh). Standard library only.
 """
-# Version: 4
-# Last Changed: 2026-12-14 UTC
+# Version: 5
+# Last Changed: 2026-12-24 UTC
 
 import fcntl
+import glob
 import json
 import os
 import posixpath
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,7 +31,9 @@ import time
 STALE_S = 24 * 3600
 FAILED = object()  # a fetch failed: the plugin keeps its earlier cache entry
 TIMEOUT_S = 30
+MAX_PACKS = 5  # a cached repo with more is packed again
 PROTOCOLS = "https:ssh"  # GIT_ALLOW_PROTOCOL: no file://, no ext:: from a remote marketplace.json
+REPO_DIR = re.compile(r"^(?:https___|ssh___|git_)[A-Za-z0-9._-]*\.git$")  # the names repo_dir gives
 # url and ref come from remote files: anything that could read as a git option or another transport is refused.
 URL_OK = re.compile(r"^(?:https://|ssh://|git@[A-Za-z0-9][A-Za-z0-9.-]*:)[^\s-][^\s]*$")
 REF_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
@@ -107,11 +112,15 @@ def git_fetcher(root: str):
     return fetch
 
 
+def repo_dir(url: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", url) + ".git"
+
+
 def _fetch(root: str, url, ref):
     if not url_ok(url) or not (isinstance(ref, str) and REF_OK.match(ref)):
         print(f"update-check: refused url or ref: {url!r} {ref!r}", file=sys.stderr)
         return None
-    repo = os.path.join(root, re.sub(r"[^A-Za-z0-9._-]", "_", url) + ".git")
+    repo = os.path.join(root, repo_dir(url))
     try:
         if not os.path.isdir(repo):
             os.makedirs(root, exist_ok=True)
@@ -119,6 +128,8 @@ def _fetch(root: str, url, ref):
         git(repo, "fetch", "--depth", "1", "--quiet", "--", url, ref)
         # The sha, not FETCH_HEAD, for reads: a later fetch of another ref into this repo moves FETCH_HEAD.
         sha = git(repo, "rev-parse", "FETCH_HEAD").strip()
+        # A ref, so the next fetch has a commit to offer and gets the difference only.
+        git(repo, "update-ref", "refs/deck/last", sha)
     except (OSError, subprocess.SubprocessError) as err:
         print(f"update-check: {url} {ref}: {err}", file=sys.stderr)
         return None
@@ -245,6 +256,26 @@ def check(key: str, markets, fetch, counts: list):
     return available(entry, snap, fetch) if entry else None
 
 
+def tidy(root: str, named) -> None:
+    """Packs each cached repo with over MAX_PACKS packs again, and removes the ones whose folder is not in
+    `named` (None: removes none). Runs after the last read: gc drops every commit but the last one fetched."""
+    if not os.path.isdir(root):
+        return
+    for entry in list(os.scandir(root)):
+        if not entry.is_dir(follow_symlinks=False) or not REPO_DIR.match(entry.name):
+            continue
+        try:
+            # "." as the git dir: the folder itself is the bare repo, never one above it or in $GIT_DIR.
+            if git(entry.path, "rev-parse", "--is-bare-repository", "--git-dir").split() != ["true", "."]:
+                continue
+            if named is not None and entry.name not in named:
+                shutil.rmtree(entry.path)
+            elif len(glob.glob(os.path.join(glob.escape(entry.path), "objects", "pack", "*.pack"))) > MAX_PACKS:
+                git(entry.path, "gc", "--prune=now", "-q")
+        except (OSError, subprocess.SubprocessError) as err:
+            print(f"update-check: {entry.name}: {err}", file=sys.stderr)
+
+
 def write_atomic(path: str, data) -> None:
     with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(path), delete=False, encoding="utf-8") as tmp:
         try:
@@ -271,9 +302,15 @@ def refresh(fetch=None, now=None) -> int:
         markets = read_json(os.path.join(plugins_dir(), "known_marketplaces.json")) or {}
         plugins, tried, fetched = {}, 0, 0
         counts = [0, 0]  # marketplace fetches tried, fetched
-        for key in installed():
+        have, urls = installed(), set()
+
+        def noted(url, ref="HEAD"):
+            urls.add(url)
+            return fetch(url, ref)
+
+        for key in have:
             try:
-                result = check(key, markets, fetch, counts)
+                result = check(key, markets, noted, counts)
             except Exception as err:  # noqa: BLE001 - a malformed item is skipped, the refresh goes on
                 print(f"update-check: {key}: {err!r}", file=sys.stderr)
                 continue
@@ -285,6 +322,10 @@ def refresh(fetch=None, now=None) -> int:
         tried, fetched = counts
         checked = old.get("checkedAt", 0) if tried and not fetched else int(now if now is not None else time.time())
         write_atomic(os.path.join(root, "updates.json"), {"checkedAt": checked, "plugins": plugins})
+        # A failed read or fetch hides the plugin repos a marketplace names: then no repo is removed.
+        known = [repo_url(m.get("source")) for m in markets.values() if isinstance(m, dict)] if isinstance(markets, dict) else []
+        whole = have and known and tried == fetched
+        tidy(os.path.join(root, "updates"), {repo_dir(url) for url in (*urls, *filter(None, known))} if whole else None)
     return 0
 
 

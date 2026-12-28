@@ -1,6 +1,6 @@
 // The settings panel: the band's deck menU label and the /deck command open a dialog pane drawn from the
 // settings list (list.ts) and the config atom (config.ts); a control per setting writes the file
-// through saveSetting, a status.* one re-applies the status line after it, a colors.* one the theme;
+// through saveSetting, a colors.* one re-applies the theme after it;
 // the claude section draws its own rows from the /config rows and ~/.claude/settings.json (claude.ts),
 // and the economy tab draws the claude section's model, compaction and tool-output rows with that
 // same code (they write settings.json and env, not deck config),
@@ -11,16 +11,15 @@
 // no tab button); the hooks tab draws its switches; the tools tab runs the hygiene skills and shows
 // their last run (tools-tab.ts), and writes the health and economy reports (reports.ts); the models tab
 // draws the model economics chart (model-econ-chart.ts) from the job's extract and starts the job, the page
-// server and the publish copy (model-econ.ts); the health
+// server and the page's artifact (model-econ.ts); the health
 // tab shows deck's own checks (health-run.ts), the Claude Code
 // sessions (health-tab.ts) and the read-only Matchers row (hooks-tab.ts); the home tab, the
 // first, shows deck's state at a glance with 3 toggles (tab-home.tsx). The band also mounts the selection's
 // hidden action buttons (selectBand), so the Global keybindings reach them while deck owns the band,
 // and draws the health warning line over itself while a check is a problem.
 // The layout switches and the metrics line work only in the fullscreen terminal, said by a dim note
-// row when the pane draws anywhere else; the status section previews the line with the script
-// itself. Every tab draws on one grid (grid.ts): a label, an optional ⓘ column, a control and a dim
-// hint, one line per row, every control at one x. Pure view helpers and the notes are exported for the tests.
+// row when the pane draws anywhere else. Every tab draws on one grid (grid.ts): a label, an optional
+// ⓘ column, a control and a dim hint, one line per row, every control at one x. Pure view helpers and the notes are exported for the tests.
 // The tabs draw in one file each (tab-*.tsx) with the row kit (panel-kit.tsx); this file draws the
 // band, the tab rows and the Closes, and re-exports the names the tests import from here.
 import { atom, read } from 'claude-code'
@@ -29,7 +28,7 @@ import type { EngineInterface, On, RenderElement, RenderNode } from 'claude-code
 import { ownPendingCount } from './applied'
 import { scanAgents } from './agents'
 import { CLOSE_BG } from './controls'
-import { DEFAULT_CONFIG, loadConfig, nextChoice, saveSetting } from './config'
+import { DEFAULT_CONFIG, loadConfig, nextChoice } from './config'
 import { clearDetail, shownDetail } from './detail'
 import { detailView } from './detail-pane'
 import type { HealthCheck } from './health-checks'
@@ -50,7 +49,7 @@ import { AGENTS_HEAD, AGENTS_LEGEND, AGENTS_NOTE, AGENTS_PARTS, AGENTS_REMOVE_NO
 import { clearHealth, drawHealth } from './tab-health'
 import { clearHome, drawHome } from './tab-home'
 import { drawHooks, HOOKS_NOTE } from './tab-hooks'
-import { CHAT_NOTE, drawLayout, drawPicker, KEYS_NOTE, MANAGED_NOTE, SELECTION_NOTE, THEME_NOTE } from './tab-layout'
+import { drawLayout, drawPicker, KEYS_NOTE, SELECTION_NOTE, THEME_NOTE } from './tab-layout'
 import { ARTIFACT_ASK, clearModels, drawModels, MODELS_ROWS } from './tab-models'
 import { clearPlugins, drawPlugins, MCP_NOTE, PLUGINS_NOTE, RULES_NOTES, SKILL_STATES, SKILLS_NOTE } from './tab-plugins'
 import { clearRemoveAsk, clearTools, drawTools, reportCells } from './tab-tools'
@@ -65,7 +64,7 @@ export { fieldValue, HEADING_BG, HEADING_FG, moveItem, PANE, rowsOf }
 export type { DeckPanelRow }
 export { AGENTS_HEAD, AGENTS_LEGEND, AGENTS_NOTE, AGENTS_PARTS, AGENTS_REMOVE_NOTE, AGENTS_STEPS_NOTE, ECONOMY_NOTE, ECONOMY_PARTS, ENV_NOTE, LAYOUT_PARTS, PART_NOTES }
 export { HOOKS_NOTE }
-export { CHAT_NOTE, KEYS_NOTE, MANAGED_NOTE, SELECTION_NOTE, THEME_NOTE }
+export { KEYS_NOTE, SELECTION_NOTE, THEME_NOTE }
 export { ARTIFACT_ASK, MODELS_ROWS }
 export { MCP_NOTE, PLUGINS_NOTE, RULES_NOTES, SKILL_STATES, SKILLS_NOTE }
 export { reportCells }
@@ -73,19 +72,14 @@ export { reportCells }
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 // The loader takes this literal from this file: the panel topic's redraw counter.
 const REDRAW = { plugin: 'deck', key: 'redraw' } as const
-// The band's chat view word, 1 blue per view (compact, texts, full); the deck menu's fill.
-const VIEW_BLUE = ['#9ec5ff', '#5fa8ff', '#3d7eff']
+// The deck menu's fill.
 const MENU_BG = '#3a3a3a'
-
-// The tab buttons' labels: the economy tab holds the cache rows and the layout one the colors rows,
-// so the bars are named for what they are; every other tab keeps its section name (lowercase).
-export const TAB_LABELS: Readonly<Record<string, string>> = { status: 'bottom bar', metrics: 'metrics bar' }
 
 // The section whose rows the pane shows; a drawing that finds it gone falls back to the first.
 // Home on the process's first open; module state, so a later open keeps the last tab chosen.
 let chosen = 'home'
 
-export const NEEDS_FULLSCREEN = 'needs fullscreen: layout and metrics line are off'
+export const NEEDS_FULLSCREEN = 'needs fullscreen: the CPU and RAM card is off'
 
 /** The list's sections, in list order, no duplicates. */
 export function sectionsOf(list: DeckSetting[]): string[] {
@@ -143,10 +137,10 @@ export function registerPanel(on: On): void {
     // A suggestion worth a Make (script-suggest.ts): module state, no read here.
     const mark = bandWorthMark()
     // The key row at the right: each label names its leader key (leader.ts) inside the word, bold and
-    // underlined; only deck menu takes a click. c and t reach deck by hidden buttons that carry the
+    // underlined; only deck menu takes a click. c reaches deck by a hidden button that carries the
     // key's spare engine action (Button `action`), as the selection's do.
-    const leader = (hint: 'cache' | 'view' | 'menu') => LEADER_KEYS.find(row => row.hint === hint)!
-    const keyed = (hint: 'cache' | 'view' | 'menu', label: string) => {
+    const leader = (hint: 'cache' | 'menu') => LEADER_KEYS.find(row => row.hint === hint)!
+    const keyed = (hint: 'cache' | 'menu', label: string) => {
       const at = label.indexOf(leader(hint).key)
       return [
         label.slice(0, at),
@@ -164,20 +158,11 @@ export function registerPanel(on: On): void {
     const warmer = anyRowOn((await read($, CONFIG)).values)
     // Returned, not voided: the press settles once the stop is written and the row redrawn.
     const stop = () => toggleStop($).then(() => bump($, 'panel'), (err: unknown) => logError($, `deck: the cache refresh stop: ${err}`))
-    // The chat view: a press writes the next one to layout.chatView as the panel does. Terminal
-    // fullscreen only, like the rest of the layout.
-    const views = ['compact', 'texts', 'full']
-    // Unset or an unknown value draws as full, as register.tsx does.
-    const found = views.indexOf(String((await read($, CONFIG)).values['layout.chatView']))
-    const at = found < 0 ? views.length - 1 : found
-    const flip = () => void saveSetting($, 'layout.chatView', views[(at + 1) % views.length]!).catch(err => logError($, `deck: the chat view: ${err}`))
-    const fullscreen = fullscreenNote(e.surface, e.viewport?.isFullscreen) === ''
     const band = (
       <Box key="deck-band" justifyContent="flex-end">
         {await selectBand($, e)}
         <Box flexDirection="row" display="none">
           <Button key="carrier-cache" action={leader('cache').action} plain dimColor label="·" onPress={stop} />
-          {fullscreen ? <Button key="carrier-view" action={leader('view').action} plain dimColor label="·" onPress={flip} /> : null}
         </Box>
         <Box key="deck-keys" gap={1}>
           <Text color="text" dimColor={!warmer}>
@@ -186,16 +171,6 @@ export function registerPanel(on: On): void {
               {cache}
             </Text>
           </Text>
-          {fullscreen ? (
-            <Text color="text" dimColor>
-              |
-            </Text>
-          ) : null}
-          {fullscreen ? (
-            <Text color="text">
-              {keyed('view', 'chat:')} <Text color={VIEW_BLUE[at]}>{views[at]}</Text>
-            </Text>
-          ) : null}
           {/* A plain Button: a labelled one adds its own brackets. Its fill starts at the separator. */}
           <Button key="deck-open" plain onPress={() => void openPanel($)}>
             <Text color="white" backgroundColor={MENU_BG}>
@@ -239,7 +214,7 @@ export function registerPanel(on: On): void {
     sections.push('health')
     if (!sections.includes(chosen)) chosen = sections[0]!
     const rows = tabRows(sections)
-    const closeAt = closeRow(rows, one => TAB_LABELS[one] ?? one)
+    const closeAt = closeRow(rows, one => one)
     // One kit per drawing (panel-kit.tsx): the elements, the body every row goes into and the row
     // helpers; the ⓘ column only on a tab with row explanations (info.ts).
     const body: RenderNode[] = []
@@ -270,7 +245,7 @@ export function registerPanel(on: On): void {
               {row.tabs.map(one => (
                 <Button
                   key={`section-${one}`}
-                  label={TAB_LABELS[one] ?? one}
+                  label={one}
                   variant={one === chosen ? 'primary' : undefined}
                   onPress={() => chooseTab($, one)}
                 />
@@ -302,9 +277,9 @@ export function registerPanel(on: On): void {
       body.push(close('deck-close-bottom'))
       return drawn(body)
     }
-    // One tab file draws the chosen tab's rows (the layout one three tabs, the claude one three); the
-    // open color picker draws after the layout tab's rows.
-    if (chosen === 'layout' || chosen === 'metrics' || chosen === 'status') await drawLayout($, kit, chosen, e)
+    // One tab file draws the chosen tab's rows (the claude one three tabs); the open
+    // color picker draws after the layout tab's rows.
+    if (chosen === 'layout') await drawLayout($, kit)
     if (chosen === 'claude' || chosen === 'agents' || chosen === 'economy') await drawClaude($, kit, chosen)
     if (chosen === 'plugins') await drawPlugins($, kit)
     drawPicker($, kit, chosen)

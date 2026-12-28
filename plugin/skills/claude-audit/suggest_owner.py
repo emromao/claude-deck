@@ -1,5 +1,5 @@
-# Version: 2
-# Last Changed: 2026-11-11 UTC
+# Version: 4
+# Last Changed: 2026-12-24 UTC
 # Owner guess for script_suggest.py: the skill a person typed, the parent session's owner of a
 # subagent file, or the workflow step of a workflow agent file. Stdlib only, no network.
 from __future__ import annotations
@@ -10,9 +10,11 @@ import re
 
 COMMAND_NAME = re.compile(r"<command-name>/?([^<>\s]+)</command-name>")
 # Typed names with no SKILL.md (Claude Code's built-in commands and the deck's own): they leave the
-# owner as it was. shortcut: a command missing here counts as a skill; add it when one shows up.
+# owner as it was, and collect.py never counts one as a prompt.
+# shortcut: a command missing here counts as a skill; add it when one shows up, and raise
+# transcript_index.VERSION, as for any change here that gives a line another skill.
 BUILTIN = frozenset({
-    "add-dir", "agents", "bashes", "btw", "bug", "chrome", "clear", "color", "compact", "config",
+    "add-dir", "agents", "bashes", "btw", "bug", "cd", "chat-layout", "chrome", "clear", "color", "compact", "config",
     "context", "copy", "cost", "deck", "deck-debug", "desktop", "doctor", "effort",
     "exit", "export", "extra-usage", "fast", "feedback", "fork", "help", "hooks", "ide", "init",
     "insights", "install-github-app", "install-slack-app", "keybindings", "login", "logout", "mcp",
@@ -20,7 +22,7 @@ BUILTIN = frozenset({
     "plugin", "pr-comments", "privacy-settings", "quit", "release-notes", "reload-plugins",
     "reload-skills", "remote-env", "rename", "resume", "review", "rewind", "sandbox",
     "scroll-speed", "security-review", "skills", "stats", "status", "statusline", "tasks",
-    "teleport", "terminal-setup", "theme", "todos", "toast", "upgrade", "usage", "vim",
+    "teleport", "terminal-setup", "theme", "todos", "toast", "tui", "upgrade", "usage", "vim",
 })
 
 

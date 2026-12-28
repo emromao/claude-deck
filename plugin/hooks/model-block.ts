@@ -4,15 +4,17 @@
 // engine takes one unmatched turn.step and PreModelSwitch hook, so the pin's call blockStep and blockSwitch.
 // The mod API has no per-session route to fast mode (turn.step carries no speed), so at each start
 // the row sets `fastMode` in settings.json off for every session; the engine reapplies it from the file.
+// It also keeps CLAUDE_CODE_DISABLE_FAST_MODE=1 in that file's `env` (deck's own, marked), which Claude Code reads
+// at launch, so the wrapper and a direct headless run on the same config dir start with fast mode off.
 // A switch away from a warm cache re-reads the whole history, so the confirm row has the engine ask first.
 import { atom, read } from 'claude-code'
 import type { EngineInterface, On, TurnStepInput } from 'claude-code'
 
-import { DEFAULT_CONFIG } from './config'
+import { configWarning, DEFAULT_CONFIG, isObject, saveSettingStrict, storedValue, watchConfig } from './config'
 import { logAction } from './economy'
 import { logError } from './health-log'
 import { writeWhole } from './run'
-import { inFileLock, mergeSetting, parseObject, readSettings } from './settings-file'
+import { inFileLock, mergeEnv, mergeSetting, parseObject, parseWritable, readSettings } from './settings-file'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 const FAST_ROW = 'claude.blockFast'
@@ -165,20 +167,98 @@ export async function blockStep($: EngineInterface, e: TurnStepInput): Promise<T
 export async function fastOffAtStart($: EngineInterface, on: boolean): Promise<void> {
   // Read before the lock: a start with nothing to write never waits on another session's lock.
   if (!on || parseObject((await readSettings($)).text)?.fastMode !== true) return
-  const changed = await inFileLock($, async () => {
+  const changed = await inFileLock($, async mine => {
     const { path, text } = await readSettings($)
     if (parseObject(text)?.fastMode !== true) return false
     const merged = mergeSetting(text, 'fastMode', false)
     if (merged === undefined) return false
-    await writeWhole($, path, merged)
+    await writeWhole($, path, merged, mine)
     return true
   })
   if (changed) $.ui.log('deck: fast mode set off in settings.json: the deck row "Block fast mode" is On')
 }
 
-/** The session start's step: fastOffAtStart with the row's value; a failure is logged, the start goes on. */
+export const FAST_ENV = 'CLAUDE_CODE_DISABLE_FAST_MODE'
+// deck's config key: true while FAST_ENV in settings.json `env` is the "1" deck wrote.
+export const FAST_ENV_WRITTEN = 'claude.blockFast.envWritten'
+
+/** fastEnv's step for the settings text: write "1" where unset (On), remove deck's own "1" or drop a stale mark (Off); a file or env that is no JSON object (env null too), or a file deck cannot write back (parseWritable), gets none. */
+function fastEnvStep(text: string | undefined, on: boolean, owned: boolean): 'write' | 'remove' | 'disown' | undefined {
+  const settings = parseWritable(text)
+  const env = settings?.env === undefined ? {} : settings.env
+  if (settings === undefined || !isObject(env)) return undefined
+  if (on) return env[FAST_ENV] === undefined ? 'write' : undefined
+  if (!owned) return undefined
+  return env[FAST_ENV] === '1' ? 'remove' : 'disown'
+}
+
+/**
+ * Reconciles FAST_ENV in settings.json `env` with the row in the locked queue: On writes "1" where the name is
+ * unset and marks it deck's (marked before the write, taken back when the write did not land); Off removes it only
+ * while marked and still "1". A name the user set, or changed since, stays, every other key and name too.
+ */
+export async function fastEnv($: EngineInterface, on: boolean): Promise<void> {
+  const owned = async () => (await storedValue($, FAST_ENV_WRITTEN)) === true
+  // Read before the lock, as fastOffAtStart: nothing to do never waits on another session's lock.
+  if (fastEnvStep((await readSettings($)).text, on, await owned()) === undefined) return
+  await inFileLock($, async mine => {
+    // A config deck would not save without a warning (no JSON object, a number it cannot write back) leaves both files.
+    const warning = await configWarning($)
+    if (warning !== '') throw new Error(`${warning}: an automatic save leaves it`)
+    const { path, text } = await readSettings($)
+    const step = fastEnvStep(text, on, await owned())
+    if (step === 'disown') await saveSettingStrict($, FAST_ENV_WRITTEN, undefined)
+    if (step !== 'write' && step !== 'remove') return
+    const merged = mergeEnv(text, FAST_ENV, step === 'write' ? '1' : undefined)
+    if (merged === undefined) return
+    // Strict: a deck config that turned invalid since is kept, and settings.json is not written unmarked.
+    if (step === 'write') await saveSettingStrict($, FAST_ENV_WRITTEN, true)
+    await writeWhole($, path, merged, mine).catch(async (err: unknown) => {
+      // A run timeout can fire after the rename landed: only a file read back without the "1" frees the mark;
+      // one that cannot be read, or read as an object, may hold deck's "1", so the mark stays for the next run.
+      const now = await $.fs.read(path).then(parseObject, () => undefined)
+      const env = now?.env === undefined ? {} : now.env
+      if (now !== undefined && isObject(env) && env[FAST_ENV] !== '1') await saveSettingStrict($, FAST_ENV_WRITTEN, undefined)
+      throw err
+    })
+    if (step === 'remove') await saveSettingStrict($, FAST_ENV_WRITTEN, undefined)
+  })
+}
+
+// The row's value this process last reconciled, the one last asked for, and the chain that runs them one at a time.
+let fastSeen: boolean | undefined
+let fastWanted: boolean | undefined
+let fastChain: Promise<void> = Promise.resolve()
+
+/** Reconciles the latest asked-for value after every earlier run: an Off, then an On while the Off still checks, ends On. */
+function fastEnvLogged($: EngineInterface, on: boolean): Promise<void> {
+  fastWanted = on
+  fastChain = fastChain.then(async () => {
+    if (fastWanted === undefined || fastWanted === fastSeen) return
+    // A config that loads with a warning gives the rows their defaults, no user's choice: nothing is reconciled.
+    if ((await configWarning($).catch((err: unknown) => String(err))) !== '') return
+    // Read after the check: a value asked for meanwhile is the one that counts.
+    const want = fastWanted
+    if (want === fastSeen) return
+    fastSeen = want
+    await fastEnv($, want).catch((err: unknown) => logError($, `deck: the fast mode env: ${err}`))
+  })
+  return fastChain
+}
+
+/** The session start's step: fastOffAtStart and fastEnv with the row's value, then fastEnv at each change of the row; a failure is logged, the start goes on. */
 export async function blockFastAtStart($: EngineInterface): Promise<void> {
-  await fastOffAtStart($, (await rows($)).fast).catch((err: unknown) => logError($, `deck: the fast mode block at start: ${err}`))
+  // The start reconciles whatever an earlier run left.
+  fastSeen = undefined
+  watchConfig('block-fast', values => {
+    const on = values[FAST_ROW] === true
+    if (on !== fastSeen || on !== fastWanted) void fastEnvLogged($, on)
+  })
+  // A config that cannot be read, or loads with a warning (the rows' defaults), changes nothing.
+  const on = await read($, CONFIG).then(({ values, warning }) => (warning === '' ? values[FAST_ROW] === true : undefined), () => undefined)
+  if (on === undefined) return
+  await fastOffAtStart($, on).catch((err: unknown) => logError($, `deck: the fast mode block at start: ${err}`))
+  await fastEnvLogged($, on)
 }
 
 export function registerModelBlock(on: On): void {

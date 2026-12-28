@@ -1,4 +1,4 @@
-// The settings list's checks and the config file, <claude dir>/claude-deck/config.json, which holds only
+// The settings values' checks and the config file, <claude dir>/claude-deck/config.json, which holds only
 // the values the operator changed: pure merge functions, the ones that read and write it through $, and
 // the watch that reloads it in every open session.
 import type { EngineInterface } from 'claude-code'
@@ -6,7 +6,7 @@ import type { EngineInterface } from 'claude-code'
 import type { DeckAgentRule, DeckConfigState, DeckConfigValues, DeckItem, DeckSetting } from '../types'
 import { fixRow, ROW_KEY, type RowTtl } from './keepalive-row'
 import { DECK_LIST } from './list'
-import { runAtRoot, withFileLock, writeWhole } from './run'
+import { fileSign, runAtRoot, withFileLock, writeWhole } from './run'
 import { SELECTION_COLORS } from './selection'
 
 /** A session id as a file name: each character outside [A-Za-z0-9_-] becomes `_`, as the status line's SID. */
@@ -14,9 +14,6 @@ export function fileId(session: string): string {
   return session.replace(/[^\w-]/g, '_')
 }
 
-const SECTIONS: readonly unknown[] = ['layout', 'metrics', 'status', 'selection', 'colors', 'claude', 'agents', 'plugins', 'hooks', 'economy', 'models']
-const TYPES: readonly unknown[] = ['bool', 'choice', 'text', 'number', 'itemList', 'color', 'highlight', 'agentRules', 'keepalive']
-const APPLIES: readonly unknown[] = ['theme', 'config', 'settings', 'env', 'deny', 'modelEffort', 'envFlags', 'permissionMode', 'cacheTtl', 'keybindings', 'ponytail', 'rules']
 const SIDES: readonly unknown[] = ['left', 'right']
 
 // The Agent tool's own model and effort values; '' is "not set". Here, not in agents.ts, because
@@ -65,7 +62,7 @@ export function isMcpServerName(value: unknown): value is string {
 }
 
 /** Whether `value` fully fits the entry: a number within its min and max when set, an itemList's value names each of its items once. */
-function fits(entry: DeckSetting, value: unknown): boolean {
+export function fits(entry: DeckSetting, value: unknown): boolean {
   switch (entry.type) {
     case 'bool':
       return typeof value === 'boolean'
@@ -95,65 +92,6 @@ function fits(entry: DeckSetting, value: unknown): boolean {
     }
   }
   return false
-}
-
-/** What is wrong with one list entry (its first problem), or ''. */
-function entryProblem(entry: unknown, seen: Set<string>): string {
-  if (!isObject(entry)) return 'not an object'
-  if (typeof entry.key !== 'string' || entry.key === '') return 'no key'
-  if (seen.has(entry.key)) return 'listed twice'
-  if (typeof entry.label !== 'string' || entry.label === '') return 'no label'
-  if (!SECTIONS.includes(entry.section)) return `unknown section ${JSON.stringify(entry.section)}`
-  if (!TYPES.includes(entry.type)) return `unknown type ${JSON.stringify(entry.type)}`
-  const { choices, items } = entry
-  // A /config entry's choices come from its row.
-  if (entry.type === 'choice' && entry.applies !== 'config' && !(Array.isArray(choices) && choices.length > 0 && choices.every(choice => typeof choice === 'string'))) {
-    return 'a choice needs its choices'
-  }
-  if ((entry.min !== undefined || entry.max !== undefined) && entry.type !== 'number') return 'min and max are for a number row'
-  if (entry.word !== undefined && (entry.type !== 'number' || typeof entry.word !== 'string' || !/^[a-z]+$/.test(entry.word))) return "a word is a number row's lower-case word"
-  if (entry.type === 'itemList') {
-    const keys = Array.isArray(items) && items.every(item => isObject(item) && typeof item.key === 'string' && typeof item.label === 'string') ? items.map(item => item.key) : []
-    if (keys.length === 0 || new Set(keys).size !== keys.length) return 'an itemList needs its items, each key once'
-  }
-  const { aliases } = entry
-  if (aliases !== undefined && (entry.applies !== 'deny' || !Array.isArray(aliases) || aliases.length === 0 || !aliases.every(one => typeof one === 'string' && one !== ''))) {
-    return "aliases are a deny entry's non-empty rule list"
-  }
-  if (entry.applies !== undefined) {
-    if (!APPLIES.includes(entry.applies)) return `unknown applies ${JSON.stringify(entry.applies)}`
-    // A keybindings entry names a key set, an envFlags one its env names, a rules one writes fixed
-    // files: none needs a target.
-    if (entry.applies !== 'keybindings' && entry.applies !== 'envFlags' && entry.applies !== 'rules' && (typeof entry.target !== 'string' || entry.target === '')) return 'a target is needed'
-    if (entry.applies === 'config' && entry.type !== 'bool' && entry.type !== 'choice') return 'a /config entry is a bool or a choice'
-    if (entry.applies === 'settings' && entry.type !== 'choice' && entry.type !== 'bool' && entry.type !== 'number' && entry.type !== 'text') return 'a settings.json entry is a bool, a choice, a number or a text'
-    if (entry.applies === 'env' && entry.type !== 'bool' && entry.type !== 'number' && entry.type !== 'choice' && entry.type !== 'text') return 'an env entry is a bool, a number, a choice or a text'
-    if (entry.applies === 'deny' && entry.type !== 'bool') return 'a deny entry is a bool'
-    if (entry.applies === 'modelEffort' && entry.type !== 'choice') return 'a modelEffort entry is a choice'
-    if (entry.applies === 'permissionMode' && entry.type !== 'choice') return 'a permissionMode entry is a choice'
-    if (entry.applies === 'cacheTtl' && entry.type !== 'choice') return 'a cacheTtl entry is a choice'
-    if (entry.applies === 'envFlags' && (entry.type !== 'bool' || !Array.isArray(entry.targets) || entry.targets.length === 0 || !entry.targets.every(one => typeof one === 'string' && one !== ''))) return 'an envFlags entry is a bool with its targets'
-    if (entry.applies === 'keybindings' && entry.type !== 'bool') return 'a keybindings entry is a bool'
-    if (entry.applies === 'rules' && entry.type !== 'bool') return 'a rules entry is a bool'
-    if (entry.applies === 'ponytail' && entry.type !== 'bool' && entry.type !== 'choice') return 'a ponytail entry is a bool or a choice'
-    // Its value lives in /config, settings.json or ponytail's file: deck's file stores nothing, so no default needs to fit.
-    if (entry.applies !== 'theme') return ''
-  }
-  // A deck number row defaulting to null is off until a number is typed (Cleanup temp files days).
-  if (entry.type === 'number' && entry.default === null) return ''
-  return fits(entry as DeckSetting, entry.default) ? '' : `the default ${JSON.stringify(entry.default)} does not fit`
-}
-
-/** The settings list's errors, one per bad entry, each naming its key; [] when the list is valid. */
-export function validateList(list: unknown): string[] {
-  if (!Array.isArray(list)) return ['the settings list is not an array']
-  const seen = new Set<string>()
-  return list.flatMap((entry: unknown, i) => {
-    const problem = entryProblem(entry, seen)
-    const key = isObject(entry) && typeof entry.key === 'string' && entry.key !== '' ? entry.key : `entry ${i}`
-    seen.add(key)
-    return problem === '' ? [] : [`${key}: ${problem}`]
-  })
 }
 
 /**
@@ -216,7 +154,14 @@ export function valueWarnings(list: DeckSetting[], stored: DeckConfigValues): st
   })
 }
 
-/** The config file's text as values: none stored when missing; nothing, with a warning, when it is no JSON object. */
+// Every number JSON.stringify writes back as it reads: 1e400 parses to Infinity, which it would write as null.
+export const writable = (value: unknown): boolean =>
+  typeof value === 'number' ? Number.isFinite(value) : isObject(value) || Array.isArray(value) ? Object.values(value).every(writable) : true
+
+/**
+ * The config file's text as values: none stored when missing; nothing, with a warning, when it is no JSON object;
+ * its values with a warning when it holds a number deck cannot write back (writable), so a save keeps the file first.
+ */
 export function parseStored(text: string | undefined): { values: DeckConfigValues; warning: string } {
   if (text === undefined) return { values: {}, warning: '' }
   let parsed: unknown
@@ -225,7 +170,7 @@ export function parseStored(text: string | undefined): { values: DeckConfigValue
   } catch (err) {
     return { values: {}, warning: `config.json is not valid JSON (${err instanceof Error ? err.message : String(err)})` }
   }
-  if (isObject(parsed)) return { values: parsed, warning: '' }
+  if (isObject(parsed)) return { values: parsed, warning: writable(parsed) ? '' : 'config.json holds a number deck cannot write back' }
   const kind = parsed === null ? 'null' : Array.isArray(parsed) ? 'an array' : `a ${typeof parsed}`
   return { values: {}, warning: `config.json holds ${kind}, not an object` }
 }
@@ -305,6 +250,12 @@ async function readStored($: EngineInterface, path: string): Promise<{ values: D
   return parseStored((await $.fs.exists(path)) ? await $.fs.read(path) : undefined)
 }
 
+/** The warning loadConfig gives the config file as it is now; '' when it loads clean. */
+export async function configWarning($: EngineInterface): Promise<string> {
+  const read = await readStored($, await configPath($))
+  return [read.warning, ...valueWarnings(DECK_LIST, read.values)].filter(one => one !== '').join('; ')
+}
+
 /** One key's value as the config file stores it, a listed key or not; undefined when unset or the file is bad. */
 export async function storedValue($: EngineInterface, key: string): Promise<unknown> {
   return (await readStored($, await configPath($))).values[key]
@@ -326,16 +277,22 @@ async function setConfig($: EngineInterface, state: DeckConfigState): Promise<vo
 
 /** Reads the config file into the config atom: the mod runs on the defaults where it has no good value. */
 export async function loadConfig($: EngineInterface): Promise<DeckConfigState> {
-  const read = await readStored($, await configPath($))
+  const path = await configPath($)
+  const last = configSign
+  // Before the read, so a save after it is a change to the next tick; a failed stat leaves the load to go on.
+  const sign = await fileSign($, path).catch(() => last)
+  const read = await readStored($, path)
   const state = {
     values: effectiveValues(DECK_LIST, read.values),
     warning: [read.warning, ...valueWarnings(DECK_LIST, read.values)].filter(one => one !== '').join('; '),
   }
   await setConfig($, state)
+  // Not over a 'stale' (or another load's sign) set meanwhile: the next tick then loads again.
+  if (configSign === last) configSign = sign
   return state
 }
 
-// The config file's last sign (`<mtimeMs>:<size>`, 'none' for no file); undefined until the first tick.
+// The config file's sign (fileSign) at the last good load; undefined before it.
 let configSign: string | undefined
 // A /clear or a resume wiped the config atom: the next prompt loads it before it reads a row.
 let stale = false
@@ -356,24 +313,12 @@ export async function freshConfig($: EngineInterface): Promise<void> {
   await loadConfig($)
 }
 
-/** Whether a tick's sign is a change: the first one (no `last`) only records it. */
-export function configChanged(last: string | undefined, sign: string): boolean {
-  return last !== undefined && last !== sign
-}
-
-/** One watch tick: one stat of the config file, and loadConfig only when its sign changed; true when it reloaded. */
+/** One watch tick: one stat of the config file, and loadConfig only when its sign is not the last good load's; true when it reloaded. */
 export async function configTick($: EngineInterface): Promise<boolean> {
-  const sign = await $.fs.stat(await configPath($)).then(
-    stat => `${stat.mtimeMs}:${stat.size}`,
-    (err: unknown) => {
-      if (String((err as { code?: unknown } | undefined)?.code ?? err).includes('ENOENT')) return 'none'
-      throw err
-    },
-  )
-  const changed = configChanged(configSign, sign)
-  configSign = sign
-  if (changed) await loadConfig($)
-  return changed
+  if ((await fileSign($, await configPath($))) === configSign) return false
+  // It records the sign itself, once the load is good: a failed one is tried again.
+  await loadConfig($)
+  return true
 }
 
 // The config file's saves, one after another in this process: each re-reads the file in its turn
@@ -383,26 +328,28 @@ let saveQueue: Promise<unknown> = Promise.resolve()
 
 /**
  * One save step: the file is re-read inside the queue and `merge` makes the next values from it
- * (returning undefined writes nothing), a file that does not parse is kept as .bad-<epoch ms> first,
- * then the file is written whole and the atom reloaded.
+ * (returning undefined writes nothing), a file that does not parse is kept as .bad-<epoch ms> first
+ * (`strict`: the save throws and leaves it), then the file is written whole and the atom reloaded.
  */
-async function saveVia($: EngineInterface, merge: (values: DeckConfigValues) => DeckConfigValues | undefined): Promise<void> {
+async function saveVia($: EngineInterface, merge: (values: DeckConfigValues) => DeckConfigValues | undefined, strict = false): Promise<void> {
   const run = saveQueue.then(async () => {
     const path = await configPath($)
     // Another session's save between this read and this write would be lost: the lock holds them apart.
-    const saved = await withFileLock($, `${path}.lock.d`, async () => {
+    const saved = await withFileLock($, `${path}.lock.d`, async mine => {
       const read = await readStored($, path)
       const values = merge(read.values)
       if (values === undefined) return undefined
       let warning = ''
+      if (read.warning !== '' && strict) throw new Error(`${read.warning}: an automatic save leaves it`)
       if (read.warning !== '') {
         const bad = `${path}.bad-${Date.now()}`
+        await mine()
         const moved = await runAtRoot($, ['mv', '--', path, bad])
         // Never write over a bad file that could not be kept.
         if (moved.exitCode !== 0) throw new Error(`${read.warning}, and it could not be kept as ${bad}: ${moved.stderr.trim()}`)
         warning = `${read.warning}; kept as ${bad}`
       }
-      await writeWhole($, path, `${JSON.stringify(values, null, 2)}\n`)
+      await writeWhole($, path, `${JSON.stringify(values, null, 2)}\n`, mine)
       return { values, warning }
     })
     if (saved === undefined) return
@@ -420,12 +367,9 @@ export function saveSetting($: EngineInterface, key: string, value: unknown): Pr
   return saveVia($, values => ({ ...values, [key]: value }))
 }
 
-/** Removes the keys from the config file in 1 save; none of them stored writes nothing. */
-export function dropSettings($: EngineInterface, keys: readonly string[]): Promise<void> {
-  return saveVia($, values => {
-    if (!keys.some(key => Object.hasOwn(values, key))) return undefined
-    return { ...values, ...Object.fromEntries(keys.map(key => [key, undefined])) }
-  })
+/** saveSetting for a write no user asked for: a config file that does not parse is never replaced, the save throws. */
+export function saveSettingStrict($: EngineInterface, key: string, value: unknown): Promise<void> {
+  return saveVia($, values => ({ ...values, [key]: value }), true)
 }
 
 /**

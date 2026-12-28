@@ -11,6 +11,7 @@ import type { EngineInterface, On, TurnCompleteInput } from 'claude-code'
 
 import type { DeckConfigValues, DeckKeepaliveLedger } from '../types'
 import { cacheFile, parseCacheState, type DeckCacheState } from './cache-guard'
+import { refreshCacheState } from './cache-state'
 import { claudeDir, DEFAULT_CONFIG } from './config'
 import { economyOn, fileId } from './economy'
 import { appendLine, logError } from './health-log'
@@ -36,7 +37,7 @@ type Entry = {
   ttl?: CacheTtl
   windows?: Record<PauseState, number>
   usage?: unknown
-  reason?: 'window' | 'blackout' | 'new-turn' | 'fork-failed' | 'compact-failed' | 'off' | 'below-floor' | 'no-cache' | 'ledger' | 'key' | 'clear' | 'resume'
+  reason?: 'window' | 'blackout' | 'new-turn' | 'fork-failed' | 'compact-failed' | 'off' | 'below-floor' | 'no-cache' | 'ledger' | 'key' | 'clear' | 'resume' | 'expired' | 'compacted' | 'model-switch'
   tokens?: number
   style?: string
   // A stop key's end: the pings its window still had, the economy report's saving.
@@ -179,6 +180,12 @@ async function fire($: EngineInterface, id: string, mine: Pause, plan: Plan, pin
     mine.held = true
     return
   }
+  // Past the expiry (a suspend, a stalled worker) no cache is left: a fork or a compaction would pay for the whole context.
+  if (t >= plan.expiresAtMs) {
+    endPause($, id, mine)
+    await log($, id, t, { event: 'stop', reason: 'expired' })
+    return
+  }
   if (!ping) return stopPoint($, id, mine, plan, v, t, 'window')
   // A stop key's press: this tick may be its stop instead of a ping.
   await stopDue($)
@@ -212,6 +219,8 @@ async function fire($: EngineInterface, id: string, mine: Pause, plan: Plan, pin
   }
   if (stopped?.mode === 'off') return
   const r = await $.model.fork({ prompt: KEEPALIVE_PROMPT }).catch((err: unknown) => logError($, `deck: the keepalive ping: ${err}`))
+  // The fork moves the cache's expiry but fires no session.measure.
+  await refreshCacheState($)
   if (pauses.get(id) !== mine) return
   if (r === undefined || !r.isAnswered) {
     endPause($, id, mine)
@@ -237,15 +246,16 @@ async function stopPoint($: EngineInterface, id: string, mine: Pause, plan: Plan
   // B follows the switch and needs a paid ping first: no compaction from a stop with 0 pings.
   const compactOn = plan.profile === 'n4' ? plan.pingsSent >= 1 && plan.state !== 'mid' : plan.profile === 'B' ? plan.pingsSent >= 1 && economyOn(v, 'keepaliveCompact') : economyOn(v, 'keepaliveCompact')
   if (stopAction({ ttl: plan.ttl, compactOn, contextTokens: tokens, floor }) === 'compact') {
+    // Before it runs, so deck's own session.compact hook finds no pause to end.
+    endPause($, id, mine)
     try {
       const done = await $.session.compact()
+      await refreshCacheState($)
       // A hook's veto ran no compaction.
       if (!('skip' in done && done.skip)) await log($, id, t, { event: 'compact', tokens })
     } catch (err) {
       logError($, `deck: the keepalive compaction: ${err}`)
       await log($, id, t, { event: 'stop', reason: 'compact-failed' })
-    } finally {
-      endPause($, id, mine)
     }
     return
   }
@@ -300,7 +310,7 @@ async function feedLedger($: EngineInterface, id: string, e: TurnCompleteInput, 
   let ledger = typeof held.value?.ledger === 'number' ? held.value.ledger : 0
   // A turn that started after the last turn's expiry (gap ≤ an hour) paid a 5m rewrite 1h would have read warm.
   const startMs = nowMs - e.durationMs
-  // The stored expiry is real only when it postdates the write that stored it; a state the status line never refreshed has none.
+  // The stored expiry is real only when it postdates the write that stored it; a state no request has refreshed since has none.
   const expiredAtMs = held.value?.expiresAt !== undefined && held.value.atMs !== undefined && held.value.expiresAt * 1000 >= held.value.atMs ? held.value.expiresAt * 1000 : undefined
   if (expiredAtMs !== undefined && startMs > expiredAtMs && startMs - expiredAtMs <= COLD_GAP_MS) ledger = afterColdReturn(ledger, cache.tokens ?? 0, await readOf($))
   // Only a counted turn carries usage: its cache write is the saving's size; an interrupt or API error carries none.
@@ -316,20 +326,19 @@ async function startPause($: EngineInterface, e: TurnCompleteInput): Promise<voi
   if (!interactiveId(id)) return
   // A stop keeps the window in force, its cutoff and timer, and opens none (the hard rule).
   if ((await stopOf($, id)) !== undefined) return
-  // A /clear while the stop read ran found no pause to end: none opens under the old id.
+  // Every row Off: no state write and no log line.
+  if (!anyRowOn(await values($))) return
+  // A /clear while these reads ran found no pause to end: none opens under the old id.
   if ((await $.session.id()) !== id) return
   endPause($, id)
   const mine: Pause = {}
   pauses.set(id, mine)
-  const [cache, agents, v, nowMs] = await Promise.all([cacheState($, id), $.agent.list().catch(() => []), values($), $.clock.now()])
-  // Every 5m turn end feeds the ledger, pause or no pause, even one a prompt took over: the turn's write is the saving B spends.
+  // Written after the pause is set, so a prompt that lands during the write still ends it.
+  const [cache, agents, v, nowMs] = await Promise.all([refreshCacheState($).then(() => cacheState($, id)), $.agent.list().catch(() => []), values($), $.clock.now()])
+  // With a row On, every 5m turn end feeds the ledger, pause or no pause, even one a prompt took over: the turn's write is the saving B spends.
   await feedLedger($, id, e, cache, nowMs)
   // A later turn end or a prompt took this pause over while the reads ran.
   if (pauses.get(id) !== mine) return
-  if (!anyRowOn(v)) {
-    endPause($, id, mine)
-    return
-  }
   const ttl = cache?.ttl
   // No state, or one already past its ping time: a ping now would write the whole context, not read it.
   if (cache?.expiresAt === undefined || (ttl !== '5m' && ttl !== '1h') || cache.expiresAt * 1000 - LEAD_MS[ttl] <= nowMs) {
@@ -389,7 +398,13 @@ async function cancelPause($: EngineInterface, composer: boolean): Promise<void>
   const id = await $.session.id()
   if (composer) await clearStop($, id)
   else if ((await stopOf($, id)) !== undefined) return
-  if (endPause($, id)) await log($, id, await $.clock.now(), { event: 'stop', reason: 'new-turn' })
+  await dropPause($, id, 'new-turn')
+}
+
+/** Ends session `id`'s pause; logged only when its timer was set (a pause still reading never ran). */
+async function dropPause($: EngineInterface, id: string, reason: 'new-turn' | 'compacted' | 'model-switch'): Promise<void> {
+  const ran = pauses.get(id)?.timer !== undefined
+  if (endPause($, id) && ran) await log($, id, await $.clock.now(), { event: 'stop', reason })
 }
 
 /**
@@ -469,6 +484,17 @@ export function registerKeepalive(on: On): void {
         await cancelPause($, false)
       })().catch((err: unknown) => logError($, `deck: the keepalive cancel: ${err}`))
     }
+    return next(e)
+  })
+  // A compaction (none on a veto) and a model change leave no cache a fork could read: it would pay for the whole context.
+  on('session.compact', { trigger: ['manual', 'auto', 'plugin'] }, async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined && !('skip' in done && done.skip)) await $.session.id().then(id => dropPause($, id, 'compacted')).catch((err: unknown) => logError($, `deck: the keepalive after a compaction: ${err}`))
+    return done
+  })
+  // pin.ts holds the unmatched hook of this event, so this one names every source.
+  on('classic.PostModelSwitch', { source: ['command', 'picker', 'sdk', 'auto', 'resume'] }, async ($, e, next) => {
+    if (e.from_model !== e.to_model) await $.session.id().then(id => dropPause($, id, 'model-switch')).catch((err: unknown) => logError($, `deck: the keepalive after a model switch: ${err}`))
     return next(e)
   })
   // A main dialog still open at 4 min moves to the chat (keepalive-dialog.ts); no other AskUserQuestion hook.

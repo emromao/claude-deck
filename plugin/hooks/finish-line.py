@@ -9,8 +9,8 @@ The session's work is the cwd when it is a linked worktree, plus what the transc
 Bash `git worktree add` (the path after the options, resolved against `cd`, `-C` or the cwd) with its
 `-b` branch, the `Created worktree at ...` and `on branch ...` of an EnterWorktree result, and
 `checkout -b` / `switch -c` branches. The transcript is read line by line and only lines naming
-worktree, branch or background task markers are parsed as JSON, so a many-MB transcript costs
-one pass.
+worktree or branch markers are parsed as JSON. What a scan found and the offset it reached are
+kept in `<session id>.scan` beside the stamp, so each turn end reads only what the turn added.
 
 Each worktree is judged as the clone's origin refs have it (never a fetch: the hook
 reaches no network): dirty, HEAD merged into base (`refs/remotes/origin/HEAD`'s target, else
@@ -21,7 +21,7 @@ detached HEAD reports `detached` for its branch. A session branch left
 with no worktree that is merged is reported for deletion, local and remote.
 
 A question or a numbered FOR YOU hand-off in the last assistant message skips the check.
-A recent background task skips it too, until its task notification arrives or two hours pass.
+A background task in flight (the payload's `background_tasks`) skips it too.
 
 One block per worktree: the worktree paths and branches the reasons name are stamped in
 `<deck dir>/finish-line/<session id>`, and a check whose items are all stamped is silence (the
@@ -32,11 +32,11 @@ skipped. A worktree whose only change is untracked files, with no commits of its
 scratch text in place of "Ship it now": the files can be a probe the agent wrote. Each block
 appends `{"ts", "session", "reasons"}` to `blocks.jsonl` beside the stamp; a failed log write is
 not fatal. Fails open: any exception, a bad payload or no git - exit 0,
-no output; git calls past DEADLINE_S (under the hook's 15 s timeout) - exit 0 and a one-line
+no output; a check past DEADLINE_S (under the hook's 15 s timeout) - exit 0 and a one-line
 note. Standard library only.
 """
-# Version: 14
-# Last Changed: 2026-12-16 UTC
+# Version: 15
+# Last Changed: 2026-12-24 UTC
 
 import json
 import os
@@ -44,34 +44,24 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime
 
 import git_calls  # beside this file: the script's own folder is on sys.path
 
 GIT_TIMEOUT_S = 5  # seconds per git call
-# seconds for all the git calls of one check: under hooks.json's 15 s, so the hook says it gave up
+# seconds for the transcript scan and all the git calls of one check: under hooks.json's 15 s, so the hook says it gave up
 # before Claude Code kills it and drops its block unsaid.
 DEADLINE_S = 12.0
-SKIPPED = "deck: the finish line check skipped: its git calls ran past {:g} s."
+SKIPPED = "deck: the finish line check skipped: it ran past {:g} s."
 _deadline = [float("inf")]  # time.monotonic() at which the running check gives up
 
 
 class Late(Exception):
     """The check ran past DEADLINE_S."""
 
-# shortcut: a task that never notifies (a dev server, a crash) holds the check for 2 h; read live tasks if that bites.
-WAIT_MAX_S = 7200
+SCAN_CHECK_LINES = 5000  # the scan looks at the deadline once per this many lines
 ASSISTANT_TAIL_BYTES = 256 * 1024
-TASK_ID = r"([A-Za-z0-9_-]+)"
-LAUNCH_PREFIXES = ("Command running in background with ID: ", "moved to the background (ID: ",
-                   "Workflow launched in background. Task ID: ", "Monitor started (task ")
-TASK_LAUNCH = re.compile("(?:" + "|".join(map(re.escape, LAUNCH_PREFIXES)) + ")" + TASK_ID)
-AGENT_LAUNCH = re.compile(r"agentId: '?" + TASK_ID)
-ASYNC_MARKERS = ("Async agent launched", "async_launched")
-TASK_NOTIFICATION = re.compile(r"<task-notification>.*?<task-id>([^<\s]+)</task-id>", re.DOTALL)
 # A transcript line is parsed as JSON only when it names one of these.
-MARKERS = ("worktree", "checkout -b", "switch -c", "<task-notification>", "agentId:",
-           *LAUNCH_PREFIXES, *ASYNC_MARKERS)
+MARKERS = (b"worktree", b"checkout -b", b"switch -c")
 # EnterWorktree's result names the worktree and its branch in curly quotes; the straight forms
 # cover a quoted copy. Each pattern's first alternative is the quoted path or name.
 RE_CREATED = re.compile(r"Created worktree at [“\"']([^”\"']+)[”\"']|Created worktree at (\S+)")
@@ -145,8 +135,9 @@ def deck_dir():
     return os.path.join(root, "claude-deck") if root else None
 
 
-def worktree_add(command, cwd):
-    """(path, branch) of the first worktree add, relative to its cd, -C or session cwd."""
+def worktree_adds(command, cwd):
+    """[(path, branch)] of each worktree add, relative to its cd, -C or session cwd."""
+    found = []
     for verb, args, opts, cd in git_calls.located(command, cwd=cwd):
         if verb != "worktree" or args[:1] != ["add"]:
             continue
@@ -159,10 +150,12 @@ def worktree_add(command, cwd):
         for token in rest:
             if token in ("-b", "-B"):
                 branch = next(rest, None)
+            elif token == "--reason":
+                next(rest, None)
             elif not token.startswith("-") and path is None:
                 path = os.path.realpath(os.path.join(base, token))
-        return path, branch
-    return None, None
+        found.append((path, branch))
+    return found
 
 
 def new_branches(command):
@@ -185,99 +178,98 @@ def result_text(content):
     return ""
 
 
-def recent_launch_ids(text, timestamp, cutoff):
-    ids = TASK_LAUNCH.findall(text)
-    if any(mark in text for mark in ASYNC_MARKERS):
-        ids.extend(AGENT_LAUNCH.findall(text))
-    if not ids or not isinstance(timestamp, str):
-        return []
+def load_scan(state, stat):
+    """(offset, worktree paths, branch names, EnterWorktree call ids) of the last scan; a fresh
+    start when `state` is unread or the transcript is smaller than the offset or another file."""
     try:
-        launched = datetime.fromisoformat(timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp)
-    except ValueError:
-        return []
-    return ids if launched.tzinfo is not None and launched.timestamp() >= cutoff else []
+        with open(state, encoding="utf-8") as fh:
+            old = json.load(fh)
+        if old["inode"] == stat.st_ino and 0 <= old["offset"] <= stat.st_size:
+            return old["offset"], set(old["trees"]), set(old["branches"]), set(old["enter_ids"])
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return 0, set(), set(), set()
 
 
-def prompt_text(content):
-    """The text of a user prompt: a string, or the text parts of a content list (a queued notification)."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(part["text"] for part in content
-                         if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str))
-    return ""
+def replace_file(path, text):
+    """Writes `path` via a temp file in the same folder, so a crash leaves the old one; a failed
+    write is not fatal."""
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 
 
-def scan_transcript(path, cwd):
-    """(worktree paths, branch names, pending task ids) from the session transcript.
+def scan_transcript(path, cwd, state=None):
+    """(worktree paths, branch names) from the session transcript, read on from where the scan
+    kept in the file `state` ended. Raises Late past the check's deadline, the progress kept.
     The `Created worktree at ...` wording counts only in the result of an EnterWorktree call:
     the same words pasted into a Bash result name nothing."""
-    trees, branches, pending = set(), set(), set()
-    cutoff = time.time() - WAIT_MAX_S
-    enter_ids = set()  # the tool_use comes before its result in the JSONL
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if not any(mark in line for mark in MARKERS):
-                    continue  # the pass over a many-MB transcript
-                try:
-                    entry = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(entry, dict):
-                    continue
-                kind = entry.get("type")
-                timestamp = entry.get("timestamp")
-                if kind == "attachment":
-                    attachment = entry.get("attachment")
-                    if isinstance(attachment, dict) and attachment.get("type") == "poll_events":
-                        envelopes = attachment.get("envelopes")
-                        if isinstance(envelopes, list):
-                            text = "\n".join(part for part in envelopes if isinstance(part, str))
-                            pending.update(recent_launch_ids(text, timestamp, cutoff))
-                    elif isinstance(attachment, dict) and attachment.get("type") == "queued_command":
-                        pending.difference_update(TASK_NOTIFICATION.findall(prompt_text(attachment.get("prompt"))))
-                message = entry.get("message")
-                content = message.get("content") if isinstance(message, dict) else None
-                if kind == "user":
-                    pending.difference_update(TASK_NOTIFICATION.findall(prompt_text(content)))
-                    if isinstance(content, str):
-                        continue
-                if not isinstance(content, list):
-                    continue
-                for item in content:
-                    if not isinstance(item, dict):
-                        continue
-                    if item.get("type") == "tool_use":
-                        if item.get("name") == "EnterWorktree" and isinstance(item.get("id"), str):
-                            enter_ids.add(item["id"])
-                        if item.get("name") != "Bash":
-                            continue
-                        tool_input = item.get("input")
-                        command = tool_input.get("command") if isinstance(tool_input, dict) else None
-                        if isinstance(command, str):
-                            tree, branch = worktree_add(command, cwd)
-                            if tree:
-                                trees.add(tree)
-                            if branch:
-                                branches.add(branch)
-                            branches.update(new_branches(command))
-                    elif item.get("type") == "tool_result":
-                        is_enter = item.get("tool_use_id") in enter_ids
-                        if kind != "user" and not is_enter:
-                            continue
-                        text = result_text(item.get("content"))
-                        if kind == "user":
-                            pending.update(recent_launch_ids(text, timestamp, cutoff))
-                        if not is_enter:
-                            continue
-                        for found in RE_CREATED.finditer(text):
-                            trees.add(os.path.realpath((found.group(1) or found.group(2)).strip()))
-                        for found in RE_ON_BRANCH.finditer(text):
-                            branches.add((found.group(1) or found.group(2)).strip())
+        with open(path, "rb") as fh:
+            stat = os.fstat(fh.fileno())
+            # enter_ids: the tool_use comes before its result in the JSONL
+            offset, trees, branches, enter_ids = load_scan(state, stat) if state else (0, set(), set(), set())
+            fh.seek(offset)
+            late = False
+            for n, line in enumerate(fh, 1):
+                if any(mark in line for mark in MARKERS):
+                    scan_line(line, cwd, trees, branches, enter_ids)
+                if line.endswith(b"\n"):  # a line still being written is read again
+                    offset += len(line)
+                if n % SCAN_CHECK_LINES == 0 and time.monotonic() >= _deadline[0]:
+                    late = True
+                    break
     except OSError:
-        return set(), set(), set()
-    return trees, branches, pending
+        return set(), set()
+    if state:
+        replace_file(state, json.dumps({"inode": stat.st_ino, "offset": offset, "trees": sorted(trees),
+                                        "branches": sorted(branches), "enter_ids": sorted(enter_ids)}))
+    if late:
+        raise Late()
+    return trees, branches
+
+
+def scan_line(line, cwd, trees, branches, enter_ids):
+    """Adds what one transcript line names to the three sets."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return
+    message = entry.get("message") if isinstance(entry, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "tool_use":
+            if item.get("name") == "EnterWorktree" and isinstance(item.get("id"), str):
+                enter_ids.add(item["id"])
+            if item.get("name") != "Bash":
+                continue
+            tool_input = item.get("input")
+            command = tool_input.get("command") if isinstance(tool_input, dict) else None
+            if isinstance(command, str):
+                for tree, branch in worktree_adds(command, cwd):
+                    if tree:
+                        trees.add(tree)
+                    if branch:
+                        branches.add(branch)
+                branches.update(new_branches(command))
+        elif item.get("type") == "tool_result" and item.get("tool_use_id") in enter_ids:
+            text = result_text(item.get("content"))
+            for found in RE_CREATED.finditer(text):
+                trees.add(os.path.realpath((found.group(1) or found.group(2)).strip()))
+            for found in RE_ON_BRANCH.finditer(text):
+                branches.add((found.group(1) or found.group(2)).strip())
 
 
 def base_ref(tree):
@@ -374,11 +366,9 @@ def branch_reasons(repo, branches, checked):
     return reasons
 
 
-def find(transcript, cwd):
-    """Open-work reasons, or None to skip the check while a task is pending."""
-    trees, branches, pending = scan_transcript(transcript, cwd) if transcript else (set(), set(), set())
-    if pending:
-        return None
+def find(transcript, cwd, state):
+    """Open-work reasons; `state` is the file that keeps the transcript scan, or None."""
+    trees, branches = scan_transcript(transcript, cwd, state) if transcript else (set(), set())
     kind = worktree_kind(cwd)
     top = toplevel(cwd)
     if kind == "worktree" and top:
@@ -443,17 +433,7 @@ def stamp(deck, sid, reasons):
     except OSError:
         old = set()
     seen = old.issuperset(items)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        os.makedirs(folder, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write("".join(item + "\n" for item in items))
-        os.replace(tmp, path)
-    except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+    replace_file(path, "".join(item + "\n" for item in items))
     if seen:
         return True
     try:
@@ -526,16 +506,19 @@ def stop(payload):
         text = last_assistant_text(transcript) if transcript else ""
     if is_handoff(text):
         return 0, ""
+    # shortcut: a dev server left in the background also mutes the check, judge by task type if that hides open work.
+    tasks = payload.get("background_tasks")
+    if any(isinstance(task, dict) and task.get("status") in ("running", "pending")
+           for task in (tasks if isinstance(tasks, list) else [])):
+        return 0, ""
+    deck = deck_dir()
     _deadline[0] = time.monotonic() + DEADLINE_S
     try:
-        reasons = find(transcript, cwd)
+        reasons = find(transcript, cwd, stamp_path(deck, sid) + ".scan" if deck else None)
     except Late:
         return 0, json.dumps({"systemMessage": SKIPPED.format(DEADLINE_S)})
     finally:
         _deadline[0] = float("inf")
-    if reasons is None:
-        return 0, ""
-    deck = deck_dir()
     if not reasons:
         if deck:
             forget(deck, sid)  # the work went: the same work may return and block again

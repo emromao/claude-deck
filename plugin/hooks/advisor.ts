@@ -7,12 +7,13 @@ import type { EngineInterface, PromptSubmitInput } from 'claude-code'
 
 import type { DeckConfigValues } from '../types'
 import { askable } from './cache-guard'
-import { MODEL_IDS } from './claude'
+import { MODEL_IDS, withPrevious } from './claude'
 import { economyOn, logAction } from './economy'
 import { logError } from './health-log'
 import { quietSwitch } from './model-block'
 import { adviseSwitch, currentPair, familyOf, PIN_ROW } from './pin'
 import { writeWhole } from './run'
+import { openedForTask } from './run-visible'
 import { inFileLock, mergeSetting, parseObject, readSettings } from './settings-file'
 
 const MODELS = ['haiku', 'sonnet', 'opus'] as const
@@ -74,7 +75,7 @@ const CANCELLED = 'Not sent. Your text is back in the prompt.'
 // main turn end; the commands a Switch runs at its turn's end.
 let seen: string | undefined
 let cleared = false
-let pending: { model: string; effort: string; id: string; context?: string } | undefined
+let pending: { model: string; effort: string; context?: string; family: string } | undefined
 
 /** Takes the model-only note for the prompt that just triggered Switch. */
 export function switchContext(): string | undefined {
@@ -111,7 +112,8 @@ function logCheck($: EngineInterface, choice: Choice, usage?: { input_tokens: nu
 /**
  * For `prompt.submit`: when the row is On, the session's first prompt and the user's own idle Enter,
  * asks Haiku once; on a big mismatch asks Switch, Keep or Cancel (Keep or Cancel without the pin).
- * Switch hands the pair to the pin; Cancel drops the prompt; every failure lets it through.
+ * Switch hands the pair to the pin; Cancel drops the prompt; every failure lets it through. A session an
+ * agent opened or prompted in a Herdr terminal gets no check: the agent chose its model, and nobody sits there to answer.
  */
 export async function promptAdvisor($: EngineInterface, e: PromptSubmitInput, values: DeckConfigValues): Promise<{ drop: string } | undefined> {
   if (!economyOn(values, 'promptAdvisor') || !askable(e) || !checkable(e.text)) return undefined
@@ -126,6 +128,7 @@ export async function promptAdvisor($: EngineInterface, e: PromptSubmitInput, va
   const pair = await currentPair($, engineModel)
   const family = familyOf(pair.model)
   if (family === undefined || !(MODELS as readonly string[]).includes(family)) return undefined
+  if (await openedForTask($, e.text)) return undefined
   const now: Now = { family, ...(pair.effort === undefined ? {} : { effort: pair.effort }) }
   const reply = await $.model
     .complete({ ...CHECK, system: ADVISOR_SYSTEM, prompt: e.text.slice(0, PROMPT_CAP) })
@@ -153,14 +156,13 @@ export async function promptAdvisor($: EngineInterface, e: PromptSubmitInput, va
   if (answer === 'Switch') {
     // The 1M context stays.
     const tail = /\[1m\]$/i.test(engineModel) ? '[1m]' : ''
-    const id = MODEL_IDS[want.model] ?? want.model
-    const version = id.split('-').slice(2).join('.')
-    const pair = `${capital(want.model)}${version ? ` ${version}` : ''} at effort ${want.effort}`
+    // No version: the alias names another one by Claude Code release.
+    const pair = `${capital(want.model)} at effort ${want.effort}`
     // Haiku goes by HAIKU_NAME, never by its id: Claude Code turns tool search off for the id claude-haiku-5-5.
-    const haiku = want.model === 'haiku'
-    await adviseSwitch($, { model: haiku ? HAIKU_NAME : `${id}${tail}`, effort: want.effort })
+    const model = want.model === 'haiku' ? HAIKU_NAME : `${want.model}${tail}`
+    await adviseSwitch($, { model, effort: want.effort })
     pending = {
-      model: haiku ? HAIKU_NAME : `${want.model}${tail}`, effort: want.effort, id,
+      model, effort: want.effort, family: want.model,
       context: `deck: from this prompt on, this session runs on ${pair}. The model named in the system prompt is stale until this turn ends.`,
     }
     $.ui.log(`This session runs on ${pair} from this prompt on. This session only.`)
@@ -188,10 +190,11 @@ export async function advisorTurnDone($: EngineInterface, pinOn: boolean): Promi
   // The pin sent every request on this model already: the confirm row has no re-read to ask about.
   await quietSwitch(() => $.command.run({ command: 'model', args: want.model })).catch((err: unknown) => logError($, `deck: the prompt advisor's /model: ${err}`))
   // A command deck runs skips deck's own /effort answer, so Claude Code's /effort saves the level.
-  const key = `modelSettings.${want.id}.effortLevel`
-  const before = await savedAt($, key)
+  // Under the id its release knows: the table's or the one before it.
+  const keys = withPrevious(MODEL_IDS[want.family] ?? want.family).map(id => `modelSettings.${id}.effortLevel`)
+  const before = await Promise.all(keys.map(key => savedAt($, key)))
   await $.command.run({ command: 'effort', args: want.effort }).catch((err: unknown) => logError($, `deck: the prompt advisor's /effort: ${err}`))
-  await putBack($, key, before, want.effort).catch((err: unknown) => logError($, `deck: the prompt advisor's effort restore: ${err}`))
+  for (const [i, key] of keys.entries()) await putBack($, key, before[i], want.effort).catch((err: unknown) => logError($, `deck: the prompt advisor's effort restore: ${err}`))
 }
 
 /** The settings.json value at a dotted key path; undefined when unset or the file is no JSON object. */
@@ -203,11 +206,11 @@ async function savedAt($: EngineInterface, key: string): Promise<unknown> {
 
 /** `key` back at `was` (undefined removes it), only while it holds what /effort wrote: another value is another session's and stays. */
 async function putBack($: EngineInterface, key: string, was: unknown, wrote: string): Promise<void> {
-  await inFileLock($, async () => {
+  await inFileLock($, async mine => {
     const now = await savedAt($, key)
     if (now !== wrote || now === was) return
     const { path, text } = await readSettings($)
     const merged = mergeSetting(text, key, was)
-    if (merged !== undefined) await writeWhole($, path, merged)
+    if (merged !== undefined) await writeWhole($, path, merged, mine)
   })
 }

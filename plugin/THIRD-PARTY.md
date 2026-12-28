@@ -44,6 +44,10 @@ are copied unchanged.
 - `hooks/vendor/unbash/*.js` and `hooks/vendor/unbash/*.d.ts` ← the package's `dist/`, without the printer
 - `hooks/bash-parse.ts` imports it
 
+To update: copy the new package's `LICENSE` and the same `dist/` files over the folder, and rewrite `VERSION`
+from the package's npm metadata. Then run `sha256sum LICENSE *.js *.d.ts > SHA256SUMS` in the folder: the
+shell tests check the files against that list, so a local edit fails them.
+
 ```
 ISC License
 

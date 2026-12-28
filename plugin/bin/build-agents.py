@@ -4,8 +4,8 @@
 # <claude dir>/claude-deck/agents/<name>.local.md (docs/specs/
 # 2026-11-13-deck-coder-agents-design.md, D1 to D12). Each warning or error
 # is 1 stderr line; exit 1 on an error, 0 otherwise.
-# Version: 8
-# Last Changed: 2026-12-10 UTC
+# Version: 9
+# Last Changed: 2026-12-18 UTC
 from __future__ import annotations
 
 import argparse
@@ -174,8 +174,7 @@ def build_all(src: Path, root: Path) -> int:
         print('build-agents: no claude dir; set CLAUDE_CONFIG_DIR or HOME', file=sys.stderr)
         return 1
     claude = claude.resolve()
-    # install.sh's dist folder counts too: Claude Code reads a managed directory marketplace's plugin in place
-    if not any(is_inside(root.resolve(), claude / sub) for sub in ('plugins/cache', 'claude-deck/dist')):
+    if not (root / '.installed-copy').is_file() and not is_inside(root.resolve(), claude / 'plugins/cache'):
         return 0  # a repo or --plugin-dir root: the committed builds serve (D10)
     record_path = claude / 'claude-deck' / 'agents.json'
     record_path.parent.mkdir(parents=True, exist_ok=True)

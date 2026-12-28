@@ -1,8 +1,9 @@
-# Version: 8
-# Last Changed: 2026-12-14 UTC
+# Version: 11
+# Last Changed: 2026-12-24 UTC
 # Script suggestions: finds the inline Bash scripts Claude writes again and again in the local
 # transcripts (<home>/projects/**/*.jsonl) and lists them for the deck tools tab. Stdlib only, no
-# LLM and no network; it writes only under <home>/claude-deck/script-suggest/.
+# LLM and no network; it writes only under <home>/claude-deck/script-suggest/ and, through
+# transcript_index.py, <home>/claude-deck/transcript-index/.
 from __future__ import annotations
 
 import argparse
@@ -11,82 +12,28 @@ import glob
 import hashlib
 import json
 import os
-import re
 import sys
 import time
 from collections import Counter
 from datetime import datetime, timezone
 
-from _transcripts import claude_dir, iter_rows, ts_parse
-from suggest_owner import Owners, start_owner, typed_skill
+import transcript_index
+from _transcripts import claude_dir, ts_parse
+from script_events import code_only, line_hash, line_hashes, normalize, parse, tool_uses
+from suggest_owner import Owners, start_owner
 from suggest_store import fold_uses, unused, worth, write, write_samples
 
-MIN_CHARS = 300
 MIN_COUNT = 3
 SIMILAR = 0.5
 TOP = 10
 DAYS = 30
 EVERY_MS = 86_400_000
 CHECK_MS = 3_600_000
-# A heredoc is code when an interpreter reads its script from it (`python3 - <<`, `bash <<`) or
-# cat/tee writes it to a code file (`cat > t.py <<`); fed to cat, tee or an existing script (`x.py post 12 - <<`) its body is data (a page or comment
-# body) that no script replaces, so code_only drops it before the length check and the grouping.
-HEREDOC = re.compile(r"(?<!<)<<(-?)\s*(['\"]?)([A-Za-z_]\w*)\2")
-_INTERP = r"\b(?:python3?|bash|sh|zsh|node|perl|ruby)(?:\s+-[A-Za-z]+)*"
-CODE_HEREDOC = re.compile(
-    _INTERP + r"(?:\s+-(?:\s[^\n<]*)?|\s*)<<"
-    # cat/tee and a code file name on the heredoc line, before or after the << (`cat <<EOF > t.py`).
-    + r"|\b(?:cat|tee)\b(?=[^\n]*<<)[^\n]*\.(?:py|sh|bash|js|mjs|ts|pl|rb)\b"
-)
-
-
-def code_only(command: str) -> str:
-    out, end, keep = [], None, True
-    depth = 0
-    for line in command.split("\n"):
-        if end is not None:
-            if (line.lstrip("\t") if end[1] else line) == end[0]:
-                end = None
-                out.append(line)
-            elif keep:
-                out.append(line)
-            continue
-        out.append(line)
-        # A shift inside (( arithmetic )) is not a redirect; the expression may span lines.
-        for token in re.finditer(r"\(\(|[()]|(?<!<)<<", line):
-            op = token.group()
-            if op == "((" or (depth and op == "("):
-                depth += len(op)
-            elif depth and op == ")":
-                depth -= 1
-            elif not depth and op == "<<":
-                m = HEREDOC.match(line, token.start())
-                if m:
-                    end, keep = (m.group(3), m.group(1) == "-"), bool(CODE_HEREDOC.search(line))
-                    break
-    return "\n".join(out)
-
-VOLATILE = (
-    (re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"), "<uuid>"),
-    (re.compile(r"(?<![\w.])/(?:[\w.@+-]+/)*[\w.@+-]+/?"), "<path>"),
-    (re.compile(r"\b[0-9a-f]{7,}\b"), "<hex>"),
-    (re.compile(r"\b\d+\b"), "<n>"),
-)
-
-
-def normalize(command: str) -> set[str]:
-    for pattern, token in VOLATILE:
-        command = pattern.sub(token, command)
-    return {" ".join(line.split()) for line in command.splitlines()} - {""}
 
 
 def jaccard(a: set[str], b: set[str]) -> float:
     union = len(a | b)
     return len(a & b) / union if union else 0.0
-
-
-def tool_rows(path: str):
-    return iter_rows(path, ('"tool_use"', "<command-name>", '"toolUseResult"'))
 
 
 def commands(home: str, days: int) -> list[dict]:
@@ -95,84 +42,106 @@ def commands(home: str, days: int) -> list[dict]:
     # subagent file finds the owner at the call that spawned it.
     root = os.path.join(home, "projects")
     cutoff = time.time() - days * 86400
+    paths = []
+    for path in glob.glob(os.path.join(glob.escape(root), "**", "*.jsonl"), recursive=True):
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                paths.append(path)
+        except OSError:
+            continue
+    paths.sort(key=lambda p: ("subagents" in os.path.relpath(p, root).split(os.sep)[1:], p))
+
+    def work(db) -> list[dict]:
+        transcript_index.prune(db)
+        transcript_index.update(db, paths)
+        return replay(db, root, paths)
+
+    return transcript_index.with_index(home, work)
+
+
+def replay(db, root: str, paths: list[str]) -> list[dict]:
     seen: set[str] = set()
     owners = Owners()
     out = []
-    paths = glob.glob(os.path.join(glob.escape(root), "**", "*.jsonl"), recursive=True)
-    for path in sorted(paths, key=lambda p: ("subagents" in os.path.relpath(p, root).split(os.sep)[1:], p)):
-        try:
-            if os.path.getmtime(path) < cutoff:
-                continue
-        except OSError:
-            continue
+    for path in paths:
         session = os.path.basename(path)[: -len(".jsonl")]
         parts = os.path.relpath(path, root).split(os.sep)
         if "subagents" in parts[1:]:
             # <project>/<session>/subagents/[workflows/<run>/]agent-*.jsonl counts under its session.
             session = parts[parts.index("subagents", 1) - 1]
         tag = start_owner(path, root, owners)
-        for row in tool_rows(path):
-            tag = typed_skill(row) or tag
-            result = row.get("toolUseResult")
-            if isinstance(result, dict) and isinstance(result.get("runId"), str) and isinstance(result.get("scriptPath"), str):
-                owners.workflows[result["runId"]] = result["scriptPath"]
-            msg = row.get("message")
-            content = msg.get("content") if isinstance(msg, dict) else None
-            for block in content if isinstance(content, list) else ():
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
-                    continue
-                args = block.get("input") if isinstance(block.get("input"), dict) else {}
-                if block.get("name") == "Skill":
-                    tag = args["skill"] if isinstance(args.get("skill"), str) else tag
-                    continue
-                if block.get("name") in ("Agent", "Task") and isinstance(block.get("id"), str):
-                    owners.spawn[block["id"]] = tag
-                    continue
-                tid, command = block.get("id"), args.get("command")
-                if block.get("name") != "Bash" or not isinstance(tid, str) or tid in seen:
-                    continue
-                if not isinstance(command, str):
-                    continue
-                command = code_only(command)
-                if len(command) < MIN_CHARS:
-                    continue
+        for pos, kind, data in transcript_index.events(db, path):
+            if kind == "owner":
+                tag = data
+            elif kind == "workflow":
+                owners.workflows[data[0]] = data[1]
+            elif kind == "spawn":
+                owners.spawn[data] = tag
+            elif kind == "bash" and data[0] not in seen:
+                tid, stamp, chars, hashes = data
                 seen.add(tid)
-                stamp = row.get("timestamp")
                 out.append({
                     "id": tid,
                     "session": session,
-                    "ts": stamp if isinstance(stamp, str) else "",
-                    "command": command,
-                    "lines": normalize(command),
+                    "ts": stamp,
+                    "chars": chars,
+                    "lines": set(hashes),
                     "skill": tag,
+                    "path": path,
+                    "pos": pos,
                 })
     return out
 
 
+def read_back(cmd: dict) -> str | None:
+    # The index holds no text: the command comes from its transcript row, None when that changed.
+    try:
+        with open(cmd["path"], "rb") as f:
+            f.seek(cmd["pos"])
+            line = f.readline()
+    except OSError:
+        return None
+    for block, args in tool_uses(parse(line)):
+        if block.get("id") == cmd["id"] and isinstance(args.get("command"), str):
+            command = code_only(args["command"])
+            if len(command) == cmd["chars"] and line_hashes(command) == cmd["lines"]:
+                return command
+    return None
+
+
 def group(cmds: list[dict]) -> list[list[dict]]:
     # First fit in time order: a command joins the first group whose first member it resembles.
-    # The line index only narrows the candidates: a group sharing no line has jaccard 0.
+    # The line index only narrows the candidates: a jaccard of SIMILAR (0.5) needs half of the larger
+    # set in common, so 2 such sets share one of their rarest n // 2 + 1 lines (1 order for all sets),
+    # and neither holds over twice the lines of the other.
     groups: list[list[dict]] = []
     index: dict[str, list[int]] = {}
+    freq = Counter(line for cmd in cmds for line in cmd["lines"])
     for cmd in sorted(cmds, key=lambda c: c["ts"]):
-        near = sorted({i for line in cmd["lines"] for i in index.get(line, ())})
-        for i in near:
-            if jaccard(groups[i][0]["lines"], cmd["lines"]) >= SIMILAR:
+        size = len(cmd["lines"])
+        rare = sorted(cmd["lines"], key=lambda line: (freq[line], line))[: size // 2 + 1]
+        for i in sorted({i for line in rare for i in index.get(line, ())}):
+            lines = groups[i][0]["lines"]
+            if size <= 2 * len(lines) and len(lines) <= 2 * size and jaccard(lines, cmd["lines"]) >= SIMILAR:
                 groups[i].append(cmd)
                 break
         else:
-            for line in cmd["lines"]:
+            for line in rare:
                 index.setdefault(line, []).append(len(groups))
             groups.append([cmd])
     return groups
 
 
-def item(members: list[dict]) -> dict:
-    first, latest = members[0], members[-1]
-    lines = sorted(first["lines"])
+def tokens_of(members: list[dict]) -> int:
+    return sum(c["chars"] for c in members) // 4
+
+
+def item(members: list[dict], first: str, latest: str) -> dict:
+    # first, latest: the command text of the first and the newest member.
+    lines = sorted(normalize(first))
     tag, n = Counter(c["skill"] for c in members).most_common(1)[0]
-    head = next((line.strip() for line in latest["command"].splitlines() if line.strip()), "")
-    sessions, tokens = len({c["session"] for c in members}), sum(len(c["command"]) for c in members) // 4
+    head = next((line.strip() for line in latest.splitlines() if line.strip()), "")
+    sessions, tokens = len({c["session"] for c in members}), tokens_of(members)
     return {
         "id": hashlib.sha1("\n".join(lines).encode("utf-8")).hexdigest()[:10],
         "count": len(members),
@@ -182,9 +151,9 @@ def item(members: list[dict]) -> dict:
         "skill": tag if n * 2 > len(members) else None,
         "head": head[:80],
         # The newest copy: the shape in use now (in full in samples/<id>.txt).
-        "sample": latest["command"][:1200],
+        "sample": latest[:1200],
         "lines": lines,
-        "last_seen": latest["ts"],
+        "last_seen": members[-1]["ts"],
     }
 
 
@@ -226,7 +195,7 @@ def run(home: str, days: int, force: bool) -> int:
     with open(os.path.join(out, "job.lock"), "a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             return 0  # another session's scan runs now
         start = datetime.now(timezone.utc)
         if not force and fresh(load(path), start):
@@ -238,18 +207,26 @@ def run(home: str, days: int, force: bool) -> int:
         else:
             decisions = []
         decided = [
-            {x for x in d["lines"] if isinstance(x, str)}
+            {line_hash(x) for x in d["lines"] if isinstance(x, str)}
             for d in decisions
             if isinstance(d, dict) and d.get("status") != "removed" and isinstance(d.get("lines"), list)
         ]
-        # (item, the newest member's full text): the text goes to samples/<id>.txt only.
-        listed = [
-            (item(g), g[-1]["command"])
-            for g in group(cmds)
+        groups = [
+            g for g in group(cmds)
             if len(g) >= MIN_COUNT and not any(jaccard(g[0]["lines"], d) >= SIMILAR for d in decided)
         ]
-        listed.sort(key=lambda p: p[0]["tokens"], reverse=True)
-        listed = listed[:TOP]
+        groups.sort(key=tokens_of, reverse=True)
+        # (item, the newest member's full text): the text goes to samples/<id>.txt only.
+        listed = []
+        for g in groups:
+            if len(listed) == TOP:
+                break
+            first, latest = read_back(g[0]), read_back(g[-1])
+            if first is None or latest is None:
+                changed = g[0] if first is None else g[-1]
+                print(f"script_suggest: {changed['path']} changed during the scan; a group is left out", file=sys.stderr)
+                continue
+            listed.append((item(g, first, latest), latest))
         write_samples(out, {it["id"]: text for it, text in listed})
         write(path, {
             "ts": start.isoformat(),

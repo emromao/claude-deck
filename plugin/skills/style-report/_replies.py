@@ -1,5 +1,5 @@
-# Version: 4
-# Last Changed: 2026-11-15 UTC
+# Version: 5
+# Last Changed: 2026-12-24 UTC
 from __future__ import annotations
 
 import datetime
@@ -78,9 +78,11 @@ def replies(path: pathlib.Path, since: datetime.datetime | None = None) -> list[
 
 
 def scan(config: pathlib.Path, since: datetime.datetime) -> list[Reply]:
-    return [
-        reply
-        for path in sorted((config / "projects").glob("*/*.jsonl"))
-        if path.stat().st_mtime >= since.timestamp()
-        for reply in replies(path, since)
-    ]
+    found = []
+    for path in sorted((config / "projects").glob("*/*.jsonl")):
+        try:
+            if path.stat().st_mtime >= since.timestamp():
+                found += replies(path, since)
+        except OSError:  # deleted since the glob
+            continue
+    return found

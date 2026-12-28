@@ -16,7 +16,8 @@ WHAT   Sets the default effort for Opus: low, medium, high or xhigh.
 
 WHY    Tune how hard Opus thinks without changing the defaults for other models.
 
-HOW    Deck writes modelSettings.claude-opus-5-5.effortLevel.
+HOW    Deck writes modelSettings.claude-opus-5-6.effortLevel,
+       and the same level for claude-opus-5-5.
        Claude Code reads the saved effort when you switch to Opus.
        Saving it does not switch models or change the current effort immediately.
        Not set removes this model's override.
@@ -30,7 +31,8 @@ WHAT   Sets the default effort for Sonnet: low, medium, high or xhigh.
 
 WHY    Tune how hard Sonnet thinks without changing the defaults for other models.
 
-HOW    Deck writes modelSettings.claude-sonnet-5-5.effortLevel.
+HOW    Deck writes modelSettings.claude-sonnet-5-6.effortLevel,
+       and the same level for claude-sonnet-5-5.
        Claude Code reads the saved effort when you switch to Sonnet.
        Saving it does not switch models or change the current effort immediately.
        Not set removes this model's override.
@@ -81,6 +83,10 @@ HOW    Deck sends the session's pair with every model request. Deck answers
        /model saved back in settings.json. A subagent takes its agents-tab
        level, else its own file's, else the session's. ultrathink keeps
        Claude's effort for its turn. A resume gets the session's pair back.
+       When Claude Code falls back to another model (a refusal, an API
+       error), the model pin pauses and a toast says so. The effort stays
+       pinned. Your next model pick, /clear, a resume, or Claude Code back
+       on the pinned model ends the pause.
        Off: Claude Code's own behaviour.
 
 ## claude.blockFast
@@ -91,7 +97,20 @@ WHY    Fast mode bills each token at a higher rate.
 
 HOW    Each refusal answers one line that names this row. At each session
        start deck sets fastMode in ~/.claude/settings.json off, so every
-       session follows. Off: Claude Code's own behaviour.
+       session follows. Where unset, it also writes
+       CLAUDE_CODE_DISABLE_FAST_MODE=1 in that file's env, which Claude Code
+       reads at launch: the wrapper and a direct headless run on that config
+       dir start with fast mode off. Off removes the name only when deck wrote
+       it and it still holds 1; a value you set stays. Off: Claude Code's own
+       behaviour.
+
+COST   The name guards the next launch, not a running session: restart open
+       sessions, and start one deck session on the installed release (such as
+       2.1.352) before a Claude Code upgrade. Each config dir
+       (CLAUDE_CONFIG_DIR) is primed on its own first deck session. deck
+       checks only this file's env: a value of the name set elsewhere is left
+       as it is. While deck's config.json loads with a warning, none of this
+       is written.
 
 ## claude.blockOpusplan
 WHAT   On, the opusplan model never runs: deck refuses /model opusplan, the
@@ -617,7 +636,8 @@ WHY    Limit how widely one request can fan out into background work.
 
 HOW    Deck sets CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS.
        Open sessions get a new value. Blank removes the override.
-       Restart to clear it from open sessions. Claude Code defaults to 20.
+       Restart to clear it from open sessions. Before 2.1.349 the default is 20.
+       From 2.1.349 it is 64, or 32 on machines with 4 GB of memory or less.
 
 SEE    Max workflow agents
 
@@ -663,13 +683,16 @@ WHY    Finished worktrees pile up under .claude/worktrees.
 
 HOW    Deck checks at session start, at most once per 24 h per repo.
        It removes a worktree idle past the age, clean and merged into origin.
-       Each removal goes to worktree-clean.log. Deck does not fetch or push.
+       worktree-clean.log gets each removal, and the reason an idle one stays.
+       Deck does not fetch or push.
 
 BEFORE A worktree on branch feat/x is idle 3 days, clean and merged; row at 48h.
 AFTER  The next session start removes the folder and branch feat/x.
 
 COST   The removal runs without a question.
        A live session, a lock or unusual ignored files keep the worktree.
+       So do edits hidden from git status (skip-worktree, assume-unchanged) and
+       commits only in its reflog, as after a reset or a rebase before the merge.
 
 SEE    Cleanup leftover
 
@@ -683,11 +706,15 @@ WHY    A worktree can hold work that nobody finished.
 HOW    Deck checks with Cleanup merged, at session start, once per 24 h per repo.
        A worktree with changes is first saved to branch deck-leftover/<name>-<date>.
        A live session, a lock or a nested git repo keeps the worktree.
+       So do edits hidden from git status (skip-worktree, assume-unchanged) and
+       commits only in its reflog, as after a reset, an amend or a rebase.
 
 BEFORE A worktree with uncommitted edits is idle 20 days; the row is at 14d.
 AFTER  Its files go to branch deck-leftover/<name>-<YYYYMMDD>, then the folder goes.
 
-COST   Git-ignored files are deleted: they are not on the backup branch.
+COST   Ignored build and cache folders (.venv, node_modules, dist, __pycache__,
+       .pytest_cache, .ruff_cache) are deleted with no backup.
+       Any other git-ignored file keeps the worktree.
        The backup branch is the only copy; check it before you delete it.
 
 SEE    Cleanup merged
@@ -766,7 +793,8 @@ COST   The denied tool does not run.
 
 ## claude.deny.rmRf
 WHAT   On denies a recursive delete: rm -r, -R or --recursive (with or without -f),
-       find -delete, and find -exec rm. On on a fresh install.
+       find -delete, and find -exec rm, in a Bash or a Monitor command.
+       On on a fresh install.
 
 WHY    One recursive delete can wipe a tree that has no backup. Claude's Bash has
        no terminal, so rm -r asks nothing and acts as rm -rf.
@@ -776,12 +804,21 @@ HOW    Deck's Bash guard stops the call before it runs and tells Claude why.
        that resolves (symlinks too) strictly below /tmp or $TMPDIR; never one
        xargs runs, nor a find that follows links (-L, -H, -follow).
        rm without -r and rmdir always run. Deck writes no deny row.
-       The first start of this version sets the row: On when settings.json or
-       the managed settings hold Bash(rm -rf:*) or Bash(rm -fr:*), Off on an
-       earlier install with neither row, On on a fresh install.
-       While the row is On, each start removes those rows from settings.json.
+       In a trap's script, a target held in a variable is not checked.
        Such a row, in settings.json or the managed settings, keeps the guard
        on even with the row Off.
+
+## claude.deny.rmRfHome
+WHAT   On lets a recursive delete run below a home folder, such as /home/me/build.
+
+WHY    Build folders and old checkouts sit in the home folder, not in /tmp.
+
+HOW    The recursive delete guard treats /home/<user>/ as it treats /tmp:
+       every target is a literal absolute path, with no glob, symlinks resolved.
+       /home and a whole home folder (/home/<user>) stay blocked.
+       With recursive delete Off, this row does nothing.
+
+COST   A wrong path can wipe files that have no backup.
 
 ## claude.deny.pushForce
 WHAT   On denies a force push in every spelling: --force, -f, --force-with-lease, +ref.
@@ -815,6 +852,7 @@ WHY    A find from / crawls every mount and can run for minutes.
 
 HOW    Deck's Bash guard stops the call before it runs and tells Claude why.
        Claude then searches a path such as the repo or ~.
+       A find with -maxdepth 0, 1 or 2 runs.
 
 ## claude.guard.pkillF
 WHAT   On blocks pkill -f.

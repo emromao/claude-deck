@@ -5,8 +5,8 @@
 # suggestion when one beats the mode that ran by more than 1%. The pings are
 # not in the transcript, the keepalive's compaction responses are dropped from
 # it, so every mode replays the same user pauses. Local files only.
-# Version: 13
-# Last Changed: 2026-12-14 UTC
+# Version: 14
+# Last Changed: 2026-12-24 UTC
 import collections
 import datetime
 import glob
@@ -139,18 +139,18 @@ def session_rows(rows, result):
         ts = _ts(d["timestamp"])
         if ts is None:
             continue
-        row = prices.price_row(m.get("model"))
-        if row is None:
+        rates = prices.rates(u, m.get("model"))
+        if rates is None:
             continue
         r = msgs.get(m["id"])
         if r is None:
-            cc = u.get("cache_creation_input_tokens") or 0
+            cc = sum(prices.cache_writes(u))
             cr = u.get("cache_read_input_tokens") or 0
             r = msgs[m["id"]] = {
                 "id": m["id"], "ts": ts, "cr": cr, "cc": cc, "T": cr + cc,
                 "inp": u.get("input_tokens") or 0, "out": u.get("output_tokens") or 0,
                 "model": m.get("model"), "cost": prices.usage_cost(u, m.get("model")) or 0.0,
-                "row": row, "texts": [], "tools": [], "pre": pending, "stop": None,
+                "row": (m.get("model"), *rates), "texts": [], "tools": [], "pre": pending, "stop": None,
             }
             order.append(m["id"])
             models[m.get("model")] += 1

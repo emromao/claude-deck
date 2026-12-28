@@ -16,13 +16,11 @@ import { paneBgTick } from './pane-bg'
 import { bump } from './redraw'
 import { settingsPath } from './settings-file'
 import { adoptTick } from './stored'
-import { writeLayout } from './statusline'
+import { writeHints } from './statusline'
 import type { DeckSetting } from '../types'
-import { runAtRoot, writeWhole } from './run'
-import { gatedOff } from './version-gate'
+import { ownStartEnv, ownStat, runAtRoot, writeWhole } from './run'
 
-// The settings keys and env names Claude Code 2.1.316 reads only at start (an older one turns the
-// restart mark off, version-gate.ts); every other one deck
+// The settings keys and env names Claude Code 2.1.316 reads only at start; every other one deck
 // manages is read per use (a merged-settings getter, or process.env at use time; the settings
 // watcher re-merges and copies kept env keys into process.env), so it never needs a restart except
 // an env name the file removed. Seen in the binary:
@@ -71,16 +69,6 @@ export function rowStartKeys(entry: DeckSetting): string[] {
 /** The env names deck's rows write; unique, list order. */
 export function managedEnvNames(list: readonly DeckSetting[]): string[] {
   return [...new Set(list.flatMap(rowEnvNames).filter(name => name !== ''))]
-}
-
-/** A process environ's text (NUL-separated NAME=value) as a record, split on the first `=`; a segment with no name is skipped. */
-export function parseEnviron(text: string): Record<string, string> {
-  const env: Record<string, string> = {}
-  for (const one of text.split('\0')) {
-    const at = one.indexOf('=')
-    if (at > 0) env[one.slice(0, at)] = one.slice(at + 1)
-  }
-  return env
 }
 
 /**
@@ -234,6 +222,8 @@ export async function readSessions($: EngineInterface, dir: string, settings: st
     (await listApplied($, dir)).map(async one => {
       const file = parseApplied(await $.fs.read(`${dir}/${one.name}`).catch(() => undefined))
       if (file === undefined || file.settings !== settings) return undefined
+      // The engine refuses a read of this process's own stat: its start time is known.
+      if (file.pid === self?.pid) return file.ticks === self.ticks ? file : undefined
       if (!(await $.fs.exists(`/proc/${file.pid}`).catch(() => false))) return undefined
       if (file.ticks === undefined) return file
       return statOf(await $.fs.read(`/proc/${file.pid}/stat`).catch(() => '')).ticks === file.ticks ? file : undefined
@@ -265,15 +255,15 @@ export function ownPendingCount(): number {
 
 /** The rows some live session on this settings file must restart for; none before session.start or with no /proc. */
 export async function readPending($: EngineInterface): Promise<Map<string, DeckPending>> {
-  if (self === undefined || gatedOff('restart')) return new Map()
+  if (self === undefined) return new Map()
   const [sessions, wanted] = await Promise.all([readSessions($, self.dir, self.settings), readWanted($)])
   return pendingRows(DECK_LIST, wanted, sessions, self.pid)
 }
 
 /** Notes this process once: its pid, its start capture and its start env, then writes its file. */
 async function startApplied($: EngineInterface): Promise<void> {
-  // shortcut: no /proc/self/stat (not Linux) writes no file, so the mark never shows; read the pid elsewhere when deck runs there.
-  const { pid, ticks } = statOf(await $.fs.read('/proc/self/stat').catch(() => ''))
+  // shortcut: no /proc (not Linux) writes no file, so the mark never shows; read the pid elsewhere when deck runs there.
+  const { pid, ticks } = statOf(await ownStat($))
   if (!Number.isInteger(pid) || pid <= 0) return
   // shortcut: CLK_TCK assumed 100 (Linux default).
   const uptime = Number((await $.fs.read('/proc/uptime').catch(() => '0')).split(' ')[0])
@@ -290,7 +280,7 @@ async function startApplied($: EngineInterface): Promise<void> {
   const fresh = own !== undefined && own.pid === pid && st !== undefined && st.mtimeMs >= startedMs
   const [settings, environ, live, merged] = await Promise.all([
     settingsPath($),
-    $.fs.read('/proc/self/environ').then(parseEnviron, () => ({})),
+    ownStartEnv($, managedEnvNames(DECK_LIST)),
     liveEnv($),
     $.settings.read(),
   ])
@@ -302,7 +292,7 @@ async function startApplied($: EngineInterface): Promise<void> {
     dir,
     settings,
     captured: Object.fromEntries(START_ONLY_ENV.map(name => [name, fresh ? own.env[name] ?? undefined : live[name]])),
-    shell: shellEnv(managedEnvNames(DECK_LIST), environ),
+    shell: shellEnv(managedEnvNames(DECK_LIST), environ ?? {}),
     start: fresh ? own.start : startValues(merged),
   }
   written = ''
@@ -327,7 +317,7 @@ async function appliedTick($: EngineInterface): Promise<boolean> {
     await writeWhole($, `${me.dir}/${own}`, text)
     written = text
   }
-  const count = gatedOff('restart') ? 0 : pendingRows(DECK_LIST, await readWanted($), [file], me.pid).size
+  const count = pendingRows(DECK_LIST, await readWanted($), [file], me.pid).size
   const sign = entries
     .filter(one => one.name !== own)
     .map(one => `${one.name}:${one.mtimeMs}`)
@@ -339,11 +329,11 @@ async function appliedTick($: EngineInterface): Promise<boolean> {
   return redraw
 }
 
-/** configTick, and on a reload the status line layout file too: a hand edit of config.json reaches statusline.sh. */
-async function layoutTick($: EngineInterface): Promise<boolean> {
+/** configTick, and on a reload the status line hints file too: a changed keepalive row reaches the statusbar plugin. */
+async function hintsTick($: EngineInterface): Promise<boolean> {
   const changed = await configTick($)
-  // A failed layout write is said, but the reload still counts: the panel redraws.
-  if (changed) await writeLayout($).catch(err => say($, err))
+  // A failed hints write is said, but the reload still counts: the panel redraws.
+  if (changed) await writeHints($).catch(err => say($, err))
   return changed
 }
 
@@ -375,7 +365,7 @@ export async function startConfigWatch($: EngineInterface): Promise<void> {
     if (ticking !== undefined) return
     void run(
       Promise.all([
-        layoutTick($).catch(err => say($, err)),
+        hintsTick($).catch(err => say($, err)),
         appliedTick($).catch(err => say($, err)),
         adoptTick($).catch(err => say($, err)),
         paneBgTick($).catch(err => say($, err)),

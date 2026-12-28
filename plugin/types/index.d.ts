@@ -2,7 +2,7 @@
 export type DeckSetting = {
   key: string
   label: string
-  section: 'layout' | 'metrics' | 'status' | 'selection' | 'colors' | 'claude' | 'agents' | 'plugins' | 'hooks' | 'economy' | 'models'
+  section: 'layout' | 'selection' | 'colors' | 'claude' | 'agents' | 'plugins' | 'hooks' | 'economy' | 'models'
   type: 'bool' | 'choice' | 'text' | 'number' | 'itemList' | 'color' | 'highlight' | 'agentRules' | 'keepalive'
   /** A `choice`'s values, in the order the panel steps through them. */
   choices?: string[]
@@ -81,7 +81,7 @@ export type DeckConfigState = { values: DeckConfigValues; warning: string }
 export type DeckEconomyLog = {
   time: string
   agent: string
-  feature: 'coldGuard' | 'cacheOffBlock' | 'coldPeerOut' | 'coldPeerIn' | 'cmdDiet' | 'rmRf' | 'pushForce' | 'resetHard' | 'clean' | 'findRoot' | 'pkillF' | 'pinModelEffort' | 'blockFast' | 'blockOpusplan' | 'confirmModelSwitch' | 'spendSoft' | 'spendHard' | 'promptAdvisor' | 'haikuCap' | 'widthNote'
+  feature: 'coldGuard' | 'cacheOffBlock' | 'coldPeerOut' | 'coldPeerIn' | 'cmdDiet' | 'rmRf' | 'pushForce' | 'resetHard' | 'clean' | 'findRoot' | 'pkillF' | 'pinModelEffort' | 'blockFast' | 'blockOpusplan' | 'confirmModelSwitch' | 'spendSoft' | 'spendHard' | 'promptAdvisor' | 'haikuCap'
   tool: string
   before_chars: number
   after_chars: number
@@ -106,15 +106,6 @@ export type DeckEconomyLog = {
   rules?: string[]
 }
 
-/** One image the draft names, as its thumbnail draws it (hooks/thumbnails.tsx). */
-export type PastedImage = {
-  n: number
-  /** Absolute path of the PNG to draw (the cached paste or its converted copy); null when it can't be found. */
-  path: string | null
-  /** Pixel size; null when unknown, and the tile falls back to a default shape. */
-  size: { width: number; height: number } | null
-}
-
 /**
  * A session's B keepalive ledger (hooks/keepalive-ledger.ts): the savings in input-token equivalents;
  * `expiresAt` with `ttl` is the cache state the last write saw, written `atMs` (a turn end or a ping),
@@ -134,12 +125,11 @@ export type DeckKeepaliveStop = { cutoff: number; mode: 'off' | 'after' }
 declare module 'claude-code' {
   interface PluginState {
     // card: a redraw counter per transcript row (requestId), so the CPU and RAM card redraws that row alone.
-    // images: the draft's pasted images, which the thumbnails above the prompt draw.
     // redraw: a redraw counter per topic (api, times, turns, images, panel, band), read while drawing, so a bump draws exactly its readers.
     // open: a fold's state, one member per group (requestId) or call (tool_use_id); it outlives a reload of the module.
     // ledger: a session's B keepalive ledger, one member per session id; it outlives a reload of the module.
     // wakes: what can wake a session (a background task, a timer, a loop), one member per session id; it outlives a reload of the module.
     // keepaliveStop: a session's cache warmer stop (alt+a c), one member per session id, null once cleared; it outlives a reload of the module.
-    deck: { config: DeckConfigState; citeLit: { block: string; id: string } | null; card: StateFamily<number>; images: PastedImage[]; redraw: StateFamily<number>; open: StateFamily<boolean>; ledger: StateFamily<DeckKeepaliveLedger>; wakes: StateFamily<DeckWake[]>; keepaliveStop: StateFamily<DeckKeepaliveStop | null> }
+    deck: { config: DeckConfigState; card: StateFamily<number>; redraw: StateFamily<number>; open: StateFamily<boolean>; ledger: StateFamily<DeckKeepaliveLedger>; wakes: StateFamily<DeckWake[]>; keepaliveStop: StateFamily<DeckKeepaliveStop | null> }
   }
 }

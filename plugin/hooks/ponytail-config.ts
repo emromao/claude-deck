@@ -6,19 +6,11 @@ import type { EngineInterface } from 'claude-code'
 
 import type { DeckSetting } from '../types'
 import { claudeDirOf, isObject } from './config'
-import { inSettingsQueue } from './settings-file'
+import { inSettingsQueue, parseObject } from './settings-file'
 import { readOrNone, runAtRoot, writeWhole } from './run'
 
 /** Ponytail's levels; its own default is full. */
 export const PONYTAIL_LEVELS: readonly string[] = ['off', 'lite', 'full', 'ultra']
-
-function parsed(text: string | undefined): unknown {
-  try {
-    return text === undefined ? undefined : JSON.parse(text)
-  } catch {
-    return undefined
-  }
-}
 
 /** Ponytail's config file: under $XDG_CONFIG_HOME when set, else under ~/.config. */
 export function ponytailConfigPath(env: { XDG_CONFIG_HOME?: string; HOME?: string }): string {
@@ -27,8 +19,8 @@ export function ponytailConfigPath(env: { XDG_CONFIG_HOME?: string; HOME?: strin
 
 /** True when installed_plugins.json's text lists a `ponytail@…` plugin; a missing or bad file is false. */
 export function ponytailInstalled(text: string | undefined): boolean {
-  const file = parsed(text)
-  return isObject(file) && isObject(file.plugins) && Object.keys(file.plugins).some(key => key.startsWith('ponytail@'))
+  const file = parseObject(text)
+  return isObject(file?.plugins) && Object.keys(file.plugins).some(key => key.startsWith('ponytail@'))
 }
 
 /** The band flag's text shows the band unless it is `off` (absent: shown, as ponytail reads it). */
@@ -38,17 +30,16 @@ export function bandShown(text: string | undefined): boolean {
 
 /** The config's defaultMode when it is one of the levels, else full. */
 export function effortOf(text: string | undefined): string {
-  const file = parsed(text)
-  const mode = isObject(file) ? file.defaultMode : undefined
+  const mode = parseObject(text)?.defaultMode
   return typeof mode === 'string' && PONYTAIL_LEVELS.includes(mode) ? mode : 'full'
 }
 
 /** The config's text with defaultMode set to `level`, every other key kept; a missing file starts
  *  from {}, a present one that is no JSON object refuses: the write would drop its other keys. */
 export function withEffort(text: string | undefined, level: string): string {
-  const file = parsed(text)
-  if (text !== undefined && !isObject(file)) throw new Error('ponytail config.json is not a JSON object; nothing changed')
-  return JSON.stringify({ ...(isObject(file) ? file : {}), defaultMode: level }, null, 2)
+  const file = parseObject(text)
+  if (file === undefined) throw new Error('ponytail config.json is not a JSON object; nothing changed')
+  return JSON.stringify({ ...file, defaultMode: level }, null, 2)
 }
 
 async function paths($: EngineInterface): Promise<{ claudeDir: string; config: string }> {
@@ -80,7 +71,7 @@ export async function setPonytail($: EngineInterface, entry: DeckSetting, value:
   const level = String(value)
   await inSettingsQueue(async () => {
     let text = await readOrNone($, config)
-    if (text !== undefined && !isObject(parsed(text))) {
+    if (parseObject(text) === undefined) {
       const bad = `${config}.bad-${Date.now()}`
       const moved = await runAtRoot($, ['mv', '--', config, bad])
       // Never write over a bad file that could not be kept.

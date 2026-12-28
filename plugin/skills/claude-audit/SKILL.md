@@ -11,10 +11,11 @@ description: "Zero-token hygiene audit, alone or after /deck:claude-scout. Prese
    no other call; at or below 30, or `pct: null`, continue and record `gate: unknown`
    when null. **Skip** this step when `/deck:claude-scout` invoked this audit in the same
    session: the scout gated at its start, and its own steps grew the context since.
-1. **Run dir**: reuse the newest run dir under `<home>/.claude/claude-deck/hygiene/`
-   whose name matches `^\d{8}-\d{6}(?:-\d+)?$` (largest name wins, never a `backup-*` dir) and
-   whose `summary.json` is under 1 h old; if none, run
-   `python3 "${CLAUDE_SKILL_DIR}/collect.py" scan --days 30`. The main session reads
+1. **Run dir**: run `python3 "${CLAUDE_SKILL_DIR}/collect.py" latest --max-age 3600`: `run_dir` is
+   the newest scan of this directory under 1 h old. On `null`, run
+   `python3 "${CLAUDE_SKILL_DIR}/collect.py" scan --days 30` in one Bash call with an explicit timeout
+   of 300 s, then `latest` again. Never take another dir: its proposals can belong to another
+   project. The main session reads
    `summary.json` for the checks rows and the step 4 `list` for the proposals: `summary.json`
    holds only the scan's own proposals, never the mining, Explore or prompt-audit ones. A
    subagent reads detail files when a check needs a second look.
@@ -41,7 +42,9 @@ description: "Zero-token hygiene audit, alone or after /deck:claude-scout. Prese
    every line it prints, whole and unchanged, in a code block: every proposal of the run, the
    fixes (a rule that is wrong, stale or missing) first, then the token savings by the gain of
    1 load, then the other advice. Each line holds the id, the gain, the title, the target and
-   the edit apply will make (`manual edit` when apply cannot make it). Never cut the list and
+   the edit apply will make (`manual edit` when apply cannot make it). A last section,
+   `Already applied`, holds the proposals whose edit the files already hold; its ids need no
+   answer. Never cut the list and
    never ask with AskUserQuestion: end the turn with the line
    `Reply with the ids to apply, or decline <ids> to hide them from later reports.`
    The operator's reply names the ids; declining everything is a normal outcome. The list

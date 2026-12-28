@@ -1,6 +1,7 @@
 // deck's side of the script suggestions scan (skills/claude-audit/script_suggest.py): it starts the scan
 // detached at session start and once an hour while the session stays open, at most once a day (a stamp
-// under <claudeDir>/claude-deck; the scan's own flock keeps two sessions' runs apart), and reads its
+// under <claudeDir>/claude-deck; the scan's own flock keeps two sessions' runs apart) and again within the
+// hour after a failed scan, whose stderr stays in script-suggest.err beside the stamp, and reads its
 // suggestions.json (the tools tab's rows, the band's ✦ after each hourly check and decide). Every path
 // and id goes to the command as its own argument, never into shell text.
 import type { EngineInterface } from 'claude-code'
@@ -9,13 +10,15 @@ import { claudeDir, isObject } from './config'
 import { cut } from './grid'
 import { logError } from './health-log'
 import { bump } from './redraw'
-import { runAtRoot } from './run'
+import { readOrNone, runAtRoot } from './run'
 
 /** A scan at most once a day; a check an hour, so a session open for days still scans daily. */
 export const EVERY_MS = 86_400_000
 export const CHECK_MS = 3_600_000
-/** `$0` the script, `$@` its arguments: sh returns once the scan is forked, its output to /dev/null (model-econ.ts DETACHED). */
-const DETACHED = 'nohup python3 "$0" "$@" >/dev/null 2>&1 &'
+/** The wait after a failed scan: half of CHECK_MS, as the hourly check comes a moment less than CHECK_MS after the stamp it wrote. */
+export const RETRY_MS = CHECK_MS / 2
+/** `$0` the error file, `$@` the script and its arguments: sh returns once the scan is forked. The file takes the scan's stderr and goes only after exit 0, so it is also there, empty, while a scan runs. */
+const DETACHED = `nohup sh -c 'exec 2>"$1"; e=$1; shift; python3 "$@" >/dev/null && rm -f -- "$e"' sh "$0" "$@" >/dev/null 2>&1 &`
 /** The scan's ids: 10 hex of a sha1. Anything else is no id, so no flag or shell text reaches a command. */
 const ID = /^[0-9a-f]{10}$/
 
@@ -68,10 +71,10 @@ export function bandMark(items: Suggestion[] | null): string {
   return items?.some(s => s.worth) ? '✦' : ''
 }
 
-/** True when the stamp holds no number, lies in the future (clock set back), or EVERY_MS has passed since it. */
-export function due(stampText: string, now: number): boolean {
+/** True when the stamp holds no number, lies in the future (clock set back), or EVERY_MS (RETRY_MS when the error file exists) has passed since it. */
+export function due(stampText: string, now: number, failed: boolean): boolean {
   const last = Number(stampText)
-  return stampText.trim() === '' || !Number.isFinite(last) || last > now || now - last >= EVERY_MS
+  return stampText.trim() === '' || !Number.isFinite(last) || last > now || now - last >= (failed ? RETRY_MS : EVERY_MS)
 }
 
 /** `7× · 4 sessions · ~2.1K tok · sdd`: tokens from 1000 on in K, `no skill` without one. */
@@ -91,12 +94,33 @@ function script($: EngineInterface): string {
   return `${$.plugin.root}/skills/claude-audit/script_suggest.py`
 }
 
-/** Starts the scan detached when the stamp is due, the stamp written first; resolves when sh returns. */
+async function errorFile($: EngineInterface): Promise<string> {
+  return `${await claudeDir($)}/claude-deck/script-suggest.err`
+}
+
+/** The last non-empty line of a scan's stderr, cut to 200 columns; '' for none. */
+function lastLine(text: string): string {
+  return cut(text.trim().split('\n').pop()!.trim(), 200)
+}
+
+/** The last failed scan's error line; '' when there is none, a scan runs or the read fails. */
+export async function readScanError($: EngineInterface): Promise<string> {
+  return lastLine(await $.fs.read(await errorFile($)).catch(() => ''))
+}
+
+/** Starts the scan detached when the stamp is due, the stamp written first and an earlier failure logged; resolves when sh returns. */
 export async function startScriptSuggest($: EngineInterface): Promise<void> {
   const stamp = `${await claudeDir($)}/claude-deck/script-suggest.stamp`
-  if (!due(await $.fs.read(stamp).catch(() => ''), Date.now())) return
+  const errors = await errorFile($)
+  // Undefined for no file; one that cannot be read still counts as a failed scan.
+  const failure = await readOrNone($, errors).catch(() => '')
+  if (!due(await $.fs.read(stamp).catch(() => ''), Date.now(), failure !== undefined)) return
   await $.fs.write(stamp, String(Date.now()))
-  const ran = await runAtRoot($, ['sh', '-c', DETACHED, script($), 'run'])
+  if (failure !== undefined) {
+    const line = lastLine(failure)
+    logError($, line === '' ? 'deck: the last script suggestions scan ended before it finished' : `deck: the last script suggestions scan failed: ${line}`)
+  }
+  const ran = await runAtRoot($, ['sh', '-c', DETACHED, errors, script($), 'run'])
   if (ran.exitCode !== 0) throw new Error(ran.stderr.trim() || `sh: exit code ${ran.exitCode}`)
 }
 
@@ -141,6 +165,17 @@ async function suggestionsText($: EngineInterface): Promise<string> {
 /** suggestions.json's items; null when missing, half-written or not a scan. */
 export async function readSuggestions($: EngineInterface): Promise<Suggestion[] | null> {
   return parseSuggestions(await suggestionsText($))
+}
+
+/** When the last finished scan began, in epoch ms (suggestions.json's `ts`); undefined for none. */
+export async function readScanTime($: EngineInterface): Promise<number | undefined> {
+  try {
+    const value: unknown = JSON.parse(await suggestionsText($))
+    const at = isObject(value) && typeof value.ts === 'string' ? Date.parse(value.ts) : NaN
+    return Number.isNaN(at) ? undefined : at
+  } catch {
+    return undefined
+  }
 }
 
 /** suggestions.json's unused made scripts; [] when missing or half-written. */

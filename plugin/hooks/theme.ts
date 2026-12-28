@@ -1,6 +1,6 @@
 // deck's own Claude Code theme: the colors section's values as <claude dir>/themes/claude-deck.json,
 // and the switch that sets the `/config` theme row to it, keeping the earlier theme in
-// <claude dir>/claude-deck/theme-previous.json as the status line keeps its own. Pure functions, then
+// <claude dir>/claude-deck/theme-previous.json to restore it. Pure functions, then
 // the one that applies them through $.
 import { atom, read } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
@@ -8,7 +8,7 @@ import type { EngineInterface } from 'claude-code'
 import type { DeckConfigValues, DeckSetting } from '../types'
 import { claudeDir, DEFAULT_CONFIG, parseStored } from './config'
 import { DECK_LIST } from './list'
-import { inFileLock, mergeSetting, parseObject, readSettings } from './settings-file'
+import { inFileLock, mergeSetting, parseObject, writeSettings } from './settings-file'
 import { runAtRoot, writeWhole } from './run'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
@@ -138,7 +138,10 @@ export function themeWrites(
   // Writing over it would lose the operator's earlier theme.
   if (saved.warning !== '') return { error: 'theme-previous.json is not a JSON object; nothing changed' }
   const decision = decideTheme(enabled, current.theme, savedText === undefined ? undefined : saved.values)
-  const settings = decision.set !== undefined || decision.remove ? mergeSetting(settingsText, 'theme', decision.set) : undefined
+  const change = decision.set !== undefined || decision.remove === true
+  const settings = change ? mergeSetting(settingsText, 'theme', decision.set) : undefined
+  // A file deck cannot write back (parseWritable): the earlier theme is neither saved over nor forgotten.
+  if (change && settings === undefined) return { error: 'the settings file holds a value deck cannot write back; nothing changed' }
   const savedOut = decision.save ? `${JSON.stringify(decision.save)}\n` : decision.forget ? '{}\n' : undefined
   return { ...(settings === undefined ? {} : { settings }), ...(savedOut === undefined ? {} : { saved: savedOut }) }
 }
@@ -158,17 +161,20 @@ export async function applyTheme($: EngineInterface): Promise<void> {
   // ~/.claude/themes is there only on a machine that has a custom theme.
   const made = await runAtRoot($, ['mkdir', '-p', themes, dir])
   if (made.exitCode !== 0) throw new Error(`the theme: ${themes} or ${dir} could not be made: ${made.stderr.trim()}`)
-  await inFileLock($, async () => {
-    const settings = await readSettings($)
-    const savedText = (await $.fs.exists(savedPath)) ? await $.fs.read(savedPath) : undefined
-    const writes = themeWrites(enabled, settings.text, savedText)
-    if (writes.error !== undefined) throw new Error(`the theme: ${writes.error}`)
-    if (enabled) await writeWhole($, `${themes}/claude-deck.json`, themeText(DECK_LIST, values))
-    // On keeps the earlier theme before the settings change; Off forgets it only after the change, so a
-    // failed write never loses it. The /config theme row takes only the built-in themes (2.1.316
-    // refuses custom:), so the theme goes into the settings file, as /theme does.
-    if (enabled && writes.saved !== undefined) await writeWhole($, savedPath, writes.saved)
-    if (writes.settings !== undefined) await writeWhole($, settings.path, writes.settings)
-    if (!enabled && writes.saved !== undefined) await writeWhole($, savedPath, writes.saved)
+  await inFileLock($, async mine => {
+    let forget: string | undefined
+    await writeSettings($, mine, async text => {
+      const savedText = (await $.fs.exists(savedPath)) ? await $.fs.read(savedPath) : undefined
+      const writes = themeWrites(enabled, text, savedText)
+      if (writes.error !== undefined) throw new Error(`the theme: ${writes.error}`)
+      if (enabled) await writeWhole($, `${themes}/claude-deck.json`, themeText(DECK_LIST, values), mine)
+      // On keeps the earlier theme before the settings change; Off forgets it only after the change, so a
+      // failed write never loses it. The /config theme row takes only the built-in themes (2.1.316
+      // refuses custom:), so the theme goes into the settings file, as /theme does.
+      if (enabled && writes.saved !== undefined) await writeWhole($, savedPath, writes.saved, mine)
+      forget = enabled ? undefined : writes.saved
+      return writes.settings
+    })
+    if (forget !== undefined) await writeWhole($, savedPath, forget, mine)
   })
 }

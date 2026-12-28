@@ -41,7 +41,7 @@ export function deckRow(warning: string): HomeRow {
 
 /** The Health row: the same problem count the health tab band shows; undefined = not run yet. */
 export function healthRow(problems: number | undefined): HomeRow {
-  const note = problems === undefined ? 'not run yet' : problems === 0 ? 'no problems' : `${problems} problems`
+  const note = problems === undefined ? 'not run yet' : problems === 0 ? 'no problems' : `${problems} ${problems === 1 ? 'problem' : 'problems'}`
   const mark: Mark = problems === undefined ? '›' : problems === 0 ? '✓' : '✗'
   return { key: 'health', mark, label: 'Health', note, jump: 'health' }
 }
@@ -136,12 +136,6 @@ export function lastErrorRow(line: string | undefined, nowMs: number): HomeRow {
   return { key: 'error', mark: age < DAY_MS ? '△' : '✓', label: 'Last error', note: `${entry.area} · ${ageText(age)}`, jump: 'health' }
 }
 
-/**
- * `deck <version>`, plus `· update <version>` when the check is On and update-check.py's cache
- * (`{plugins: {"deck@<market>": {available, kind}}}`) holds a newer deck version than this one.
- * shortcut: a `sha` entry (a plugin with no version) shows nothing; deck always has a version, read
- * installed_plugins.json's commit sha as updates() does if that ever changes.
- */
 /** Whether version `a` is above `b`: their number runs compared one by one, the longer one above on an equal prefix. */
 function newerVersion(a: string, b: string): boolean {
   const [x, y] = [a, b].map(v => (v.match(/\d+/g) ?? []).map(Number))
@@ -149,6 +143,12 @@ function newerVersion(a: string, b: string): boolean {
   return x!.length > y!.length
 }
 
+/**
+ * `deck <version>`, plus `· update <version>` when the check is On and update-check.py's cache
+ * (`{plugins: {"deck@<market>": {available, kind}}}`) holds a newer deck version than this one.
+ * shortcut: a `sha` entry (a plugin with no version) shows nothing; deck always has a version, read
+ * installed_plugins.json's commit sha as updates() does if that ever changes.
+ */
 export function versionText(version: string, updates: unknown, updateCheckOn: boolean): string {
   const text = `deck ${version}`
   if (!updateCheckOn) return text

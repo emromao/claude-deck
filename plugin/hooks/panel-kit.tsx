@@ -14,7 +14,6 @@ import { infoDetail } from './detail'
 import type { Detail } from './detail'
 import { investigate, openDetail } from './detail-pane'
 import { cut, fit, NOTE_MAX, ownWidth, PANEL_COLUMNS } from './grid'
-import { asciiGlyphs } from './group'
 import { logError } from './health-log'
 import { ROW_INFO } from './info'
 import { fixRow, ROW_KEY } from './keepalive-row'
@@ -23,7 +22,6 @@ import { DECK_LIST } from './list'
 import { drawKeepaliveRow } from './panel-keepalive'
 import { bump } from './redraw'
 import { DEFAULT_SELECTION, SELECTION_COLORS } from './selection'
-import { applyStatus } from './statusline'
 import { applyTheme, colorShown } from './theme'
 import { textWidth } from './width'
 import type { DeckConfigState, DeckConfigValues, DeckItem, DeckSetting } from '../types'
@@ -53,6 +51,19 @@ export function closeList(): void {
 /** A list's options for `values`, ● on `current`; `shown` names a value as its option row reads. */
 export function marked(values: readonly string[], current: string, shown: (value: string) => string = one => one): { value: string; label: string }[] {
   return values.map(value => ({ value, label: `${value === current ? '●' : ' '} ${shown(value)}` }))
+}
+
+// terminals that draw them double-width (East Asian Ambiguous); one cell each, so no width moves. The code
+// box's 📋 is two cells wide, so it maps to `# ` and keeps its column's 2 either way.
+const ASCII: Readonly<Record<string, string>> = {
+  '│': '|', '├': '+', '└': '`', '┬': '+', '─': '-', '▼': 'v', '►': '>', '●': '*', '┆': ':', '⧉': '#',
+  '▾': 'v', '…': '~', 'ⓘ': 'i', '↑': '^', '↓': 'v', '█': '#', '⋯': '+', '·': '.', '△': '^', '▀': '-', '▄': '_',
+  '📋': '# ',
+}
+
+/** `text` with each timeline, fold, copy and panel glyph (│ ├ └ ┬ ─ ▼ ► ● ┆ ⧉ 📋 ▾ … ⓘ ↑ ↓ █ ⋯ · △ ▀ ▄) as its ASCII character; other text stays. */
+export function asciiGlyphs(text: string): string {
+  return text.replace(/[│├└┬─▼►●┆⧉📋▾…ⓘ↑↓█⋯·△▀▄]/gu, glyph => ASCII[glyph]!)
 }
 
 /** `node` with every text child and Button label as asciiGlyphs gives it: the panel under ASCII lines.
@@ -180,8 +191,7 @@ function shifted(items: DeckItem[], key: string, delta: -1 | 1): DeckItem[] {
 
 /** Saves one setting; a failed save is said in the log and in a red row: the colors section's for a
  *  colors.* one or a theme-bound cell (the User message's Background cells), which also applies the
- *  theme, else the tab's (saveProblem). A status.* save also re-writes the status line's files and the
- *  settings' statusLine; the pane's warning row shows the file's problem. */
+ *  theme, else the tab's (saveProblem); the pane's warning row shows the file's problem. */
 export function save($: EngineInterface, key: string, value: unknown): void {
   const colors = key.startsWith('colors.') || DECK_LIST.some(entry => entry.key === key && entry.applies === 'theme')
   if (colors) colorProblem = ''
@@ -190,7 +200,7 @@ export function save($: EngineInterface, key: string, value: unknown): void {
     bump($, 'panel')
   }
   saveSetting($, key, value)
-    .then(() => (key.startsWith('status.') ? applyStatus($) : colors ? applyTheme($) : undefined))
+    .then(() => (colors ? applyTheme($) : undefined))
     .catch((err: unknown) => {
       logError($, `deck: the setting ${key}: ${err}`)
       const text = err instanceof Error ? err.message : String(err)

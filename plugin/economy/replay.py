@@ -1,6 +1,6 @@
 # One per-file cache replay for the economy report; all prices are API list prices.
-# Version: 15
-# Last Changed: 2026-11-24 UTC
+# Version: 16
+# Last Changed: 2026-12-24 UTC
 import datetime
 import hashlib
 import importlib.util
@@ -50,8 +50,7 @@ def call_ttl(usage, previous):
     """The cache TTL a call wrote with; a call with no cache write keeps the previous call's."""
     if not usage.get("cache_creation_input_tokens") and previous:
         return previous
-    split = usage.get("cache_creation") or {}
-    return "1h" if isinstance(split, dict) and split.get("ephemeral_1h_input_tokens", 0) > 0 else "5m"
+    return "1h" if prices.cache_writes(usage)[1] > 0 else "5m"
 
 
 def calls_from_rows(rows, since=float("-inf")):
@@ -163,11 +162,7 @@ def replay(calls, ttl=None, delta=None, omit=(), model=None):
         usage = call["usage"]
         plain = usage.get("input_tokens") or 0
         read = usage.get("cache_read_input_tokens") or 0
-        split = usage.get("cache_creation")
-        if isinstance(split, dict):
-            w5, w1 = split.get("ephemeral_5m_input_tokens") or 0, split.get("ephemeral_1h_input_tokens") or 0
-        else:
-            w5, w1 = usage.get("cache_creation_input_tokens") or 0, 0
+        w5, w1 = prices.cache_writes(usage)
         chosen = ttl or call["ttl"]
         same_segment = previous is not None and previous["segment"] == call["segment"] and previous["model"] == call["model"]
         gap = call["time"] - previous["time"] if same_segment and call["time"] is not None and previous["time"] is not None else float("inf")
@@ -244,9 +239,7 @@ def cache_rebuilds(files):
                 cause = ("compaction" if call["segment"] != previous["segment"]
                          else "expired" if gap > TTL_SECONDS[previous["ttl"]]
                          else "model switch" if call["model"] != previous["model"] else "other")
-                split = usage.get("cache_creation")
-                w5, w1 = ((split.get("ephemeral_5m_input_tokens") or 0, split.get("ephemeral_1h_input_tokens") or 0)
-                          if isinstance(split, dict) else (usage.get("cache_creation_input_tokens") or 0, 0))
+                w5, w1 = prices.cache_writes(usage)
                 fresh = usage.get("input_tokens") or 0
                 one = causes[cause]
                 one["n"] += 1

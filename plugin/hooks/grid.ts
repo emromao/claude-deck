@@ -48,11 +48,6 @@ export function labelWidth(labels: readonly string[], max: number = LABEL_MAX): 
   return Math.min(max, labels.reduce((width, label) => Math.max(width, textWidth(label)), 0))
 }
 
-/** One shared column for a table's controls: its widest control label, at most PANEL_COLUMNS. */
-export function controlWidth(labels: readonly string[]): number {
-  return labelWidth(labels, PANEL_COLUMNS)
-}
-
 /** One control's own width, its label without the `[ ` and ` ]`: the shown text plus its mark (a space and ▾ or ✎), at least CONTROL_MIN, at most `room`. */
 export function ownWidth(shown: string, mark: '' | '▾' | '✎', room: number): number {
   return Math.min(room, Math.max(CONTROL_MIN, textWidth(shown) + (mark ? 2 : 0)))

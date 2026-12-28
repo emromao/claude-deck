@@ -1,5 +1,5 @@
-# Version: 1
-# Last Changed: 2026-11-30 UTC
+# Version: 2
+# Last Changed: 2026-12-24 UTC
 """Make a changelog ledger, gate its evidence and report the findings."""
 from __future__ import annotations
 
@@ -46,8 +46,10 @@ def targets(plugins_ts: str, installed_json: str | None, repo: str) -> tuple[dic
     for entry in re.findall(r"\{([^{}]*)\}", mods[1]):
         fields = dict(re.findall(r"\b(key|label)\s*:\s*'([^']+)'", entry))
         installs = plugins.get(fields["key"])
-        first = installs[0] if isinstance(installs, list) and installs else None
-        path = first.get("installPath") if isinstance(first, dict) else None
+        installs = [one for one in installs if isinstance(one, dict)] if isinstance(installs, list) else []
+        # the user-scope install first, as installedPlugins in deck/hooks/plugins.ts
+        best = next((one for one in installs if one.get("scope") == "user"), installs[0] if installs else {})
+        path = best.get("installPath")
         if isinstance(path, str) and os.path.isdir(path):
             found[fields["label"]] = os.path.abspath(path)
         else:

@@ -1,9 +1,10 @@
 # Economy registry, replay-backed savings, and advice. No writes or network calls.
-# Version: 46
-# Last Changed: 2026-12-14 UTC
+# Version: 50
+# Last Changed: 2026-12-24 UTC
 import collections
 import datetime
 import importlib.util
+import itertools
 import json
 import math
 import re
@@ -132,13 +133,15 @@ def place(context, event, target=False):
     return None, None
 
 
-def changed_cost(context, file, start, tokens, stop=None, omit=()):
-    calls = file["calls"]
-    segment = calls[start]["segment"]
-    delta = lambda i: tokens if i >= start and (stop is None or i < stop) and calls[i]["segment"] == segment else 0
-    engine = context["engine"]
-    before, after = engine.replay(calls, delta=delta, omit=omit), engine.replay(calls)
-    return before - after if before is not None and after is not None else None
+def changed_cost(context, file, start, tokens, stop=None):
+    """USD of `tokens` more in each prompt from call `start` to `stop` or its segment's end: no other call's cost changes."""
+    calls, engine = file["calls"], context["engine"]
+    if "priced" not in file:
+        file["priced"] = all(engine.prices.price_row(c["model"]) for c in calls)
+    if not file["priced"]:
+        return None  # as a replay of the whole file: a call with no price gives no cost
+    part = list(itertools.takewhile(lambda c: c["segment"] == calls[start]["segment"], itertools.islice(calls, start, None)))
+    return engine.replay(part, delta=lambda i: tokens if stop is None or start + i < stop else 0) - engine.replay(part)
 
 
 def event_result(context, event):
@@ -561,7 +564,8 @@ def state_only(context, key):
     if key == "economy.cmdDiet":
         return blank(len(events_for(context, key)), "the log holds command lengths and rule names, not the output; no token or USD measurement")
     if key == "claude.pinModelEffort":
-        n = len(events_for(context, key))
+        # tool "fallback": the pin yielded to Claude Code's fallback model, nothing was sent back.
+        n = sum(1 for one in events_for(context, key) if one.get("tool") != "fallback")
         return blank(n, f"{n} model or effort drifts sent back, each a prompt-cache rebuild avoided; no USD measurement")
     if key.startswith("claude.effort") or key in ("claude.thinking", "claude.thinkingSummaries", "claude.env.ultrathink"):
         total = sum(engine.prices.usage_cost(c["usage"], c["model"]) or 0 for c in calls)
@@ -697,21 +701,6 @@ def prompt_advisor(context, key):
     note = f"{len(events)} checks: " + ", ".join(f"{choices[c]} {c}" for c in ADVISOR_CHOICES)
     # An unpriced model is an unknown spend, never 0.
     return {"n": len(events), "tokens_saved": None, "usd_saved": None if None in costs else -sum(costs), "note": note, "switches": choices["switch"]}
-
-
-def width_note(context, key):
-    """The width notes sent and their context cost: each note's chars / 4 tokens at the cache-read price of the
-    window's most used main model."""
-    events = events_for(context, key)
-    if not events:
-        return blank(note="0 notes")
-    tokens = sum(number(e.get("after_chars")) for e in events) / 4
-    # shortcut: the note's line carries no model, so the window's most used main model prices it; log the model if mixed windows matter.
-    models = collections.Counter(c["model"] for f in context.get("files", []) if f["kind"] == "main" for c in f["calls"])
-    model = models.most_common(1)[0][0] if models else None
-    usd = context["engine"].prices.usage_cost({"cache_read_input_tokens": tokens}, model) if model else None
-    return {"n": len(events), "tokens_saved": -tokens, "usd_saved": -usd if usd is not None else None,
-            "note": f"{len(events)} notes, {tokens:.0f} tokens"}
 
 
 def start_banner(context, key):
@@ -874,7 +863,6 @@ GROUPS = [
     ("cost-only", finish_line, "hooks.finishLine"),
     ("cost-only", research_gate, "hooks.researchGate hooks.searchFirst"),
     ("cost-only", prompt_advisor, "economy.promptAdvisor"),
-    ("cost-only", width_note, "layout.widthNote"),
     ("state-only", start_banner, "hooks.startBanner"),
     ("state-only", state_only, """
         economy.coldGuardMinTokens economy.cmdDiet economy.cmdDietHoldout economy.keepaliveBlackout
@@ -884,7 +872,7 @@ GROUPS = [
         claude.bashOutput claude.env.fileReadTokens claude.env.mcpMaxOutputTokens claude.env.toolSearch
         claude.env.perTurnEffort claude.env.codeMode
         claude.env.maxSubagents claude.env.workflowAgents claude.workflows claude.workflowSize claude.workflowKeywords
-        plugins.ponytail.effort plugins.consultRule status.cacheWarnMin hooks.modelNotes hooks.localTime
+        plugins.ponytail.effort plugins.consultRule hooks.modelNotes hooks.localTime
         startBanner.layout startBanner.alertPct startBanner.recentDays startBanner.baseDays
     """),
 ]

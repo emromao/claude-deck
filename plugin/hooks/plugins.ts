@@ -8,8 +8,9 @@
 import type { EngineInterface } from 'claude-code'
 
 import { claudeDir, claudeJsonOf, isObject } from './config'
-import { inFileLock, parseObject, readSettings } from './settings-file'
-import { ensureDir, runAtRoot, writeWhole } from './run'
+import type { DeckLayers } from './forced'
+import { inFileLock, parseObject, readSettings, writeSettings } from './settings-file'
+import { ensureDir, runAtRoot } from './run'
 
 /** One installed plugin: its key `<name>@<marketplace>` and whether one install is user scope. */
 export type InstalledPlugin = { key: string; name: string; marketplace: string; user: boolean }
@@ -55,17 +56,33 @@ export function pluginFor(plugins: readonly InstalledPlugin[], key: string): Ins
   return plugins.find(one => one.key === key) ?? plugins.find(one => one.name === name)
 }
 
-/** On when enabledPlugins says true, Off when it says false; absent is Claude's default: On for a user-scope install. */
-export function pluginOn(plugin: InstalledPlugin, settings: Record<string, unknown> | undefined): boolean {
+/** What one settings file's enabledPlugins says of a plugin; undefined when it does not name it. */
+export function pluginSet(plugin: InstalledPlugin, settings: Record<string, unknown> | undefined): boolean | undefined {
   const enabled = settings?.enabledPlugins
   const value = isObject(enabled) ? enabled[plugin.key] : undefined
-  return typeof value === 'boolean' ? value : plugin.user
+  return typeof value === 'boolean' ? value : undefined
 }
 
-/** True only when enabledPlugins says false: an install of another scope with no entry here is not known to be off. */
-export function pluginSetOff(plugin: InstalledPlugin, settings: Record<string, unknown> | undefined): boolean {
-  const enabled = settings?.enabledPlugins
-  return isObject(enabled) && enabled[plugin.key] === false
+// The settings layers that can name a plugin, in Claude Code's order: the first one that does decides its state.
+const PLUGIN_SCOPES = ['managed', 'flag', 'local', 'project', 'user'] as const
+
+/** The scope whose enabledPlugins decides a plugin's state, and that state; undefined when none names it. The managed scope locks the plugin. */
+export function pluginDecider(plugin: InstalledPlugin, layers: DeckLayers | undefined): { scope: (typeof PLUGIN_SCOPES)[number]; on: boolean } | undefined {
+  for (const scope of PLUGIN_SCOPES) {
+    const on = pluginSet(plugin, layers?.[scope])
+    if (on !== undefined) return { scope, on }
+  }
+  return undefined
+}
+
+/** The deciding scope's On or Off; absent from every scope is Claude's default: On for a user-scope install. */
+export function pluginOn(plugin: InstalledPlugin, layers: DeckLayers | undefined): boolean {
+  return pluginDecider(plugin, layers)?.on ?? plugin.user
+}
+
+/** True only when the deciding scope says false: an install of another scope that none names is not known to be off. */
+export function pluginSetOff(plugin: InstalledPlugin, layers: DeckLayers | undefined): boolean {
+  return pluginDecider(plugin, layers)?.on === false
 }
 
 /**
@@ -161,21 +178,20 @@ export function mergeMcpjson(text: string | undefined, name: string, on: boolean
 export function recommendedState(
   entry: Recommended,
   plugins: readonly InstalledPlugin[],
-  settings: Record<string, unknown> | undefined,
+  layers: DeckLayers | undefined,
 ): { installed: boolean; on: boolean; commands: string[] } {
   const plugin = pluginFor(plugins, entry.key)
-  if (plugin !== undefined) return { installed: true, on: pluginOn(plugin, settings), commands: [] }
+  if (plugin !== undefined) return { installed: true, on: pluginOn(plugin, layers), commands: [] }
   return { installed: false, on: false, commands: [`claude plugin marketplace add ${entry.source}`, `claude plugin install ${entry.key}`] }
 }
 
 /** Writes ~/.claude/settings.json as `merge` makes it, in the queue; a file that is no JSON object stays. */
 export async function writeMerged($: EngineInterface, merge: (text: string | undefined) => string | undefined): Promise<void> {
-  await inFileLock($, async () => {
-    const { path, text } = await readSettings($)
+  await inFileLock($, mine => writeSettings($, mine, text => {
     const merged = merge(text)
     if (merged === undefined) throw new Error('~/.claude/settings.json, or the key it changes, is not what deck can merge; nothing changed')
-    await writeWhole($, path, merged)
-  })
+    return merged
+  }))
 }
 
 /**
@@ -186,10 +202,14 @@ export async function writeMerged($: EngineInterface, merge: (text: string | und
  * which BSD mv lacks), and the settings are written only once the source is gone and the target is there.
  */
 export async function setUserSkill($: EngineInterface, claudeDir: string, name: string, place: SkillPlace, want: SkillState): Promise<void> {
-  await inFileLock($, async () => {
-    const { path, text } = await readSettings($)
-    const merged = mergeSkillOverride(text, name, want === 'name-only' ? 'name-only' : undefined)
-    if (merged === undefined) throw new Error('~/.claude/settings.json, or its skillOverrides, is not a JSON object; nothing changed')
+  await inFileLock($, async mine => {
+    const merge = (text: string | undefined): string => {
+      const merged = mergeSkillOverride(text, name, want === 'name-only' ? 'name-only' : undefined)
+      if (merged === undefined) throw new Error('~/.claude/settings.json, or its skillOverrides, is not a JSON object; nothing changed')
+      return merged
+    }
+    // A bad settings file stops here, before the move.
+    merge((await readSettings($)).text)
     const to: SkillPlace = want === 'off' ? 'disabled' : 'skills'
     if (to !== place) {
       const dirOf = (one: SkillPlace): string => `${claudeDir}/${one === 'skills' ? 'skills' : 'skills.disabled'}`
@@ -202,7 +222,10 @@ export async function setUserSkill($: EngineInterface, claudeDir: string, name: 
       // mv -n skips an existing target with exit code 0 on some versions: the folders say whether it moved.
       if ((await $.fs.exists(source)) || !(await $.fs.exists(target))) throw new Error(`${source} was not moved to ${target}; settings not changed`)
     }
-    if (merged !== (text ?? '')) await writeWhole($, path, merged)
+    await writeSettings($, mine, text => {
+      const merged = merge(text)
+      return merged === text ? undefined : merged
+    })
   })
 }
 

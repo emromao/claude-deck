@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# Version: 5
-# Last Changed: 2026-11-15 UTC
+# Version: 7
+# Last Changed: 2026-12-24 UTC
 """Remove Claude Code worktrees that outlived their session (rules: worktree_rules.py).
 
   worktree_clean.py sweep --repo <path> --merged <age> --leftover <age> [--dry-run]
@@ -24,7 +24,7 @@ import worktree_rules as wr
 
 DAY_S = 86400
 AGES_S = {"48h": 48 * 3600, "7d": 7 * DAY_S, "14d": 14 * DAY_S, "1m": 30 * DAY_S}
-BACKUP_TIMEOUT_S = 120  # add -A hashes every file into the fresh index
+BACKUP_TIMEOUT_S = 120  # add -A hashes every file into the fresh index; a remove deletes every file
 
 
 def parse_age(value: str) -> float | None:
@@ -48,12 +48,28 @@ def _log(repo: str, path: str, action: str, branch: str = "-") -> None:
         print(f"worktree_clean: log write failed: {e}", file=sys.stderr)
 
 
+def _last_actions() -> dict[str, str]:
+    """The newest logged action of each worktree."""
+    claude = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    last = {}
+    try:
+        with open(os.path.join(claude, "claude-deck", "worktree-clean.log"), encoding="utf-8",
+                  errors="replace") as f:
+            for line in f:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) == 5:
+                    last[fields[2]] = fields[3]
+    except OSError:  # no log yet: every reason is new
+        pass
+    return last
+
+
 def remove(main: str, wt: wr.Worktree, force: bool = False, proc: str = "/proc") -> bool:
     if wr.lock_state(wt.lock, proc) == "stale":
         # A failure here is fine: the owner may have unlocked it, and git refuses a locked remove.
         wr._git(main, "worktree", "unlock", "--", wt.path)
     args = ["worktree", "remove"] + (["--force"] if force else []) + ["--", wt.path]
-    if wr._git(main, *args).returncode != 0 or os.path.lexists(wt.path):
+    if wr._git(main, *args, timeout=BACKUP_TIMEOUT_S).returncode != 0 or os.path.lexists(wt.path):
         return False
     _log(main, wt.path, "removed --force" if force else "removed")
     if wt.branch:
@@ -124,17 +140,32 @@ def _sweep_one(main: str, wt: wr.Worktree, merged_age: float | None,
         return "kept: in use"
     idle = wr.idle_s(wt, now)
     st = wr.status(wt.path)
-    if (merged_age is not None and idle > merged_age and not st
-            and not wr.unsafe_ignored(wt.path) and wr.merged(main, wt)):
-        if dry_run or remove(main, wt, proc=proc):
+    reason = "not idle"
+    if merged_age is not None and idle > merged_age:
+        if st:
+            reason = "uncommitted changes"
+        elif ignored := wr.unsafe_ignored(wt.path):
+            reason = f"ignored files: {ignored[0]}"
+        elif not wr.merged(main, wt):
+            reason = "not merged"
+        elif wr.hidden_edits(wt.path):
+            return "kept: hidden local edits"
+        elif wr.reflog_lost(main, wt):
+            return "kept: reflog has unmerged commits"
+        elif dry_run or remove(main, wt, proc=proc):
             return "removed: merged"
-        return "kept: remove failed"
+        else:
+            return "kept: remove failed"
     if leftover_age is None or idle <= leftover_age:
-        return "kept: not idle"
-    if wr.unsafe_ignored(wt.path):
-        return "kept: ignored files"
+        return f"kept: {reason}"
+    if ignored := wr.unsafe_ignored(wt.path):
+        return f"kept: ignored files: {ignored[0]}"
     if wr.has_submodules(wt.path):
         return "kept: submodules"  # git refuses the plain remove too: no deck path removes one
+    if wr.hidden_edits(wt.path):
+        return "kept: hidden local edits"
+    if wr.reflog_lost(main, wt):
+        return "kept: reflog has unmerged commits"
     if not st and wr.safe_head(main, wt):
         if dry_run or remove(main, wt, proc=proc):
             return "removed: leftover"
@@ -187,11 +218,14 @@ def main(argv: list[str] | None = None) -> int:
             repo = wr.main_checkout(os.path.abspath(a.repo))
             if repo is None:
                 return 0
+            last = {} if a.dry_run else _last_actions()
             for path, action in sweep(repo, merged_age, leftover_age, time.time(), a.dry_run):
+                action = " ".join(action.split())  # git's error text can hold newlines
                 if a.dry_run:
                     print(f"{path}\t{action}")
-                elif action.startswith("kept: error"):
-                    _log(repo, path, action)  # a real run shows its failures in the log
+                # Only a new reason: the daily run would repeat the same line for months.
+                elif action.startswith("kept: ") and action not in ("kept: not idle", last.get(path)):
+                    _log(repo, path, action)
     except Exception as e:  # noqa: BLE001 - the tool fails open: a bad run still exits 0
         print(f"worktree_clean: {e}", file=sys.stderr)
     return 0

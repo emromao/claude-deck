@@ -84,7 +84,7 @@ export async function rulesOn($: EngineInterface, names: readonly string[]): Pro
 async function applyRules($: EngineInterface, mode: RuleMode, names: readonly string[]): Promise<{ home: string; kept: string[] }> {
   const { home, claude, rules } = await placesOf($)
   const statePath = `${claude}/claude-deck/rules.json`
-  return withFileLock($, `${statePath}.lock.d`, async () => {
+  return withFileLock($, `${statePath}.lock.d`, async mine => {
     const state = await readOrNone($, statePath)
     const hashes = parseHashes(state)
     const kept: string[] = []
@@ -99,7 +99,7 @@ async function applyRules($: EngineInterface, mode: RuleMode, names: readonly st
       const action = ruleAction(mode, text === undefined ? undefined : await sha256(text), hashes[installedName], shippedHash)
       if (action === 'write') {
         // $.fs.write makes the rules folder when it is missing.
-        await writeWhole($, path, shipped)
+        await writeWhole($, path, shipped, mine)
         changes[installedName] = shippedHash
       } else if (action === 'remove') {
         const removed = await runAtRoot($, ['rm', '-f', '--', path])
@@ -111,10 +111,11 @@ async function applyRules($: EngineInterface, mode: RuleMode, names: readonly st
     if (parseObject(state) === undefined) {
       // A file that does not parse is kept aside, as config.ts keeps config.json: never written over.
       const bad = `${statePath}.bad-${Date.now()}`
+      await mine()
       const moved = await runAtRoot($, ['mv', '-f', '--', statePath, bad])
       if (moved.exitCode !== 0) throw new Error(`${statePath} does not parse, and it could not be kept as ${bad}: ${moved.stderr.trim()}`)
     }
-    await writeWhole($, statePath, `${JSON.stringify({ ...hashes, ...changes }, null, 2)}\n`)
+    await writeWhole($, statePath, `${JSON.stringify({ ...hashes, ...changes }, null, 2)}\n`, mine)
     return { home, kept }
   })
 }

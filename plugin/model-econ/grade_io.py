@@ -2,12 +2,13 @@
 # report, a main session's skeleton (one line per exchange, no tool output), the
 # two fixed prompts, and strict parsers of the JSON replies. Message text is read
 # here only to build the grader input; a parse error never echoes the reply.
-# Version: 8
-# Last Changed: 2026-12-08 UTC
+# Version: 9
+# Last Changed: 2026-12-24 UTC
 import json
+from collections.abc import Iterator
 from pathlib import Path
 
-from transcript import _is_operator, main_exchanges, read_rows, result_text
+from transcript import _is_operator, main_exchanges, result_text
 
 GRADES = ("success", "partial", "failed", "blocked")
 PART_TOKENS = 2_000
@@ -64,6 +65,20 @@ Use only exchange numbers from the skeleton. With no delivered task, answer {"ta
 """
 
 
+def _rows(path: Path) -> "Iterator[dict]":
+    """The rows read_rows gives, one at a time: a transcript can hold over 1 GB, more than the job's memory."""
+    with open(path, "rb") as f:
+        for line in f:
+            if not line.endswith(b"\n"):
+                return  # half-written: it waits for the next read
+            try:
+                row = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                yield row
+
+
 def cut(text: str, tokens: int) -> str:
     """The head of `text` that fits `tokens`, at 4 characters per token."""
     return text[: tokens * 4]
@@ -89,30 +104,36 @@ def _structured(row: dict) -> str:
 
 def subagent_input(path: Path) -> str:
     """The first user text (the brief) and the last assistant text or StructuredOutput input (the report), each cut to 2,000 tokens."""
-    rows, _ = read_rows(path, 0)
-    brief = next((t for r in rows if r.get("type") == "user" and not r.get("isMeta") and (t := _text(r))), "")
-    report = next((t for r in reversed(rows) if r.get("type") == "assistant" and (t := _text(r) or _structured(r))), "")
+    brief = report = ""
+    for r in _rows(path):
+        if r.get("type") == "user" and not brief and not r.get("isMeta"):
+            brief = _text(r)
+        elif r.get("type") == "assistant":
+            report = _text(r) or _structured(r) or report
     return f"<brief>\n{cut(brief, PART_TOKENS)}\n</brief>\n<report>\n{cut(report, PART_TOKENS)}\n</report>"
 
 
 def skeleton(path: Path, from_n: int) -> str:
     """One line per main-session exchange numbered `from_n` or later (from 0, as scan numbers them): operator text, final reply text, hints."""
-    rows, _ = read_rows(path, 0)
     texts = []  # [operator text, final reply text], on main_exchanges' own boundaries
-    for r in rows:
-        if r.get("isSidechain"):
-            continue
-        if r.get("type") == "user" and _is_operator(r):
-            texts.append([_text(r), ""])
-        elif texts and r.get("type") == "assistant" and _text(r):
-            texts[-1][1] = _text(r)
+
+    def rows():
+        for r in _rows(path):
+            if not r.get("isSidechain"):
+                if r.get("type") == "user" and _is_operator(r):
+                    texts.append([_line(_text(r)), ""])
+                elif texts and r.get("type") == "assistant" and _text(r):
+                    texts[-1][1] = _line(_text(r))
+            yield r
+
     lines = []
-    for ex, (op, reply) in zip(main_exchanges(rows, 0), texts):
+    exchanges = main_exchanges(rows(), 0)  # one pass fills `texts` too
+    for ex, (op, reply) in zip(exchanges, texts):
         if ex["n"] < from_n:
             continue
         h = ex["hints"]
         hints = ([f"edits={h['edits']}"] if h["edits"] else []) + [word for key, word in HINT_WORDS if h[key]]
-        lines.append(f"#{ex['n']} op: {_line(op)} | reply: {_line(reply)} | hints: {' '.join(hints) or 'none'}")
+        lines.append(f"#{ex['n']} op: {op} | reply: {reply} | hints: {' '.join(hints) or 'none'}")
     return "\n".join(lines)
 
 

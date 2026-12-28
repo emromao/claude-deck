@@ -3,7 +3,8 @@
 
 The model id is `to_model` (PostModelSwitch), else `model` (SessionStart; absent after /clear
 or a recovery), else the last assistant `message.model` in the transcript, else the settings
-`model` key when it starts with `claude-`; a `[...]` suffix such as `[1m]` is stripped. The
+`model` key when it starts with `claude-`; a `[...]` suffix such as `[1m]` is stripped, and a gateway
+id `<route>/<id>@<account>` gives its `<id>`. The
 notes are <plugin>/model-notes/<id>.md; a family id with no version (`claude-haiku`, as a
 gateway or env var can name it) takes the newest file of that family. A model with no file gets a warning for the operator
 (systemMessage) and one line for Claude, so a new id never goes unnoticed. A second SessionStart
@@ -12,8 +13,8 @@ of the same session and source within a minute adds nothing (start_context.first
 Never fails the hook: no id or any error exits 0 with no stdout. Runs only while the deck
 panel's hooks switch is On (when-on.sh). Standard library only.
 """
-# Version: 6
-# Last Changed: 2026-12-14 UTC
+# Version: 7
+# Last Changed: 2026-12-17 UTC
 
 import importlib.util
 import json
@@ -26,6 +27,8 @@ EVENTS = ("SessionStart", "PostModelSwitch")
 NOTES = pathlib.Path(__file__).parent.parent / "model-notes"
 # The id names a file in NOTES: no path separator, no leading dot.
 SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# A gateway id: 1 route segment, the model id, an optional account.
+GATEWAY_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/([^/@]+)(?:@[A-Za-z0-9._-]+)?")
 
 
 def clean(value):
@@ -33,6 +36,9 @@ def clean(value):
     if not isinstance(value, str):
         return None
     value = re.sub(r"\[[^\]]*\]$", "", value)
+    gateway = GATEWAY_ID.fullmatch(value)
+    if gateway:
+        value = gateway.group(1)
     return value if SAFE_ID.fullmatch(value) else None
 
 

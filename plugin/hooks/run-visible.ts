@@ -26,11 +26,33 @@ export function newTabId(): string {
   return id
 }
 
-/** One label of an `hc get <id> --json` reply; undefined on a failed run, bad JSON or no such label. */
-async function label($: EngineInterface, id: string, key: string): Promise<unknown> {
+/** The `hc get <id> --json` reply; undefined on a failed run or bad JSON. */
+async function terminalInfo($: EngineInterface, id: string): Promise<Record<string, unknown> | undefined> {
   const ran = await runAtRoot($, ['hc', 'get', id, '--json'], HC).catch(() => undefined)
-  if (ran === undefined || ran.exitCode !== 0) return undefined
-  const labels = parseObject(ran.stdout)?.labels
+  return ran === undefined || ran.exitCode !== 0 ? undefined : parseObject(ran.stdout)
+}
+
+/** Whether `hc send` typed the prompt `text` for another agent: its `<hc from="...">` tag leads the text. */
+export function sentByHc(text: string): boolean {
+  // Claude Code wraps a long paste in a pasted_content tag.
+  return /^\s*(?:<pasted_content id="[^"]*">\s*)?<hc from="/.test(text)
+}
+
+/** Whether another program gave this Herdr terminal the prompt `text`: `hc send` typed it (sentByHc),
+ *  the terminal has a parent, or its start command holds the prompt (`hc run --no-parent ... claude
+ *  "<task>"`). False outside Herdr or when hc fails. */
+export async function openedForTask($: EngineInterface, text: string): Promise<boolean> {
+  const terminal = await $.env.get('HC_TERMINAL_ID').catch(() => undefined)
+  if (terminal === undefined || !TERMINAL_ID.test(terminal)) return false
+  if (sentByHc(text)) return true
+  const info = await terminalInfo($, terminal)
+  const task = text.trim()
+  return typeof info?.parent === 'string' || (Array.isArray(info?.argv) && info.argv.some(arg => typeof arg === 'string' && arg.trim() === task))
+}
+
+/** One label of a terminal; undefined on a failed `hc get` or no such label. */
+async function label($: EngineInterface, id: string, key: string): Promise<unknown> {
+  const labels = (await terminalInfo($, id))?.labels
   return typeof labels === 'object' && labels !== null ? (labels as Record<string, unknown>)[key] : undefined
 }
 
