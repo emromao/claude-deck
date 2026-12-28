@@ -7,7 +7,7 @@ import { advisorSessionEnd, advisorTurnDone, promptAdvisor, switchContext } from
 import { registerAgents } from './agents'
 import { endConfigWatch } from './applied'
 import { registerBashGuard } from './bash-guard-hook'
-import { cacheOffGuard, noteTurnStart } from './cache-guard'
+import { cacheOffGuard } from './cache-guard'
 import { refreshCacheState, registerCacheState } from './cache-state'
 import { keepSpendFresh, registerCard, startCard } from './card'
 import { claudeDir, DEFAULT_CONFIG, freshConfig, loadConfig, staleConfig, transcriptPath } from './config'
@@ -19,7 +19,7 @@ import { registerIdleCompact } from './idle-compact'
 import { registerKeepalive } from './keepalive'
 import { registerStepUsage } from './step-usage'
 import { registerPanel } from './panel'
-import { coldPeerIn, coldPeerOut, deliverHeld, readSessions, sessionName } from './peer-guard'
+import { readSessions, sessionName } from './sessions'
 import { blockFastAtStart, registerModelBlock } from './model-block'
 import { PIN_ROW, registerPin } from './pin'
 import { registerSpendGuard, startTurn } from './spend-guard'
@@ -131,7 +131,7 @@ export const register: Register = on => {
   registerModelBlock(on)
   // The model and effort pin: every model request's pair, and the settings.json values a /effort or /model saved put back.
   registerPin(on)
-  // The cache state file the keepalive, the idle compaction and the cold guards read.
+  // The cache state file the keepalive, the idle compaction and the cache-off block read.
   registerCacheState(on)
   registerKeepalive(on)
   registerIdleCompact(on)
@@ -168,27 +168,7 @@ export const register: Register = on => {
     await submitSelect($, e.origin?.kind === 'composer').catch((err: unknown) => logError($, `deck: the selection: ${err}`))
     // The mode and the keyword are read from the transcript once it holds this prompt's entries.
     statusUntil = Date.now() + STATUS_MS
-    return deliverHeld($, switched === undefined ? e : { ...e, context: [...(e.context ?? []), switched] }, next)
-  })
-  // The cold peer block out: the model's SendMessage to an idle peer whose cache is cold is refused.
-  on('session.send', async ($, e, next) => {
-    const refused = await read($, CONFIG)
-      .then(({ values }) => coldPeerOut($, e, values))
-      .catch((err: unknown) => {
-        logError($, `deck: the cold peer block out: ${err}`)
-        return undefined
-      })
-    return refused ?? next(e)
-  })
-  // The cold peer block in: a peer's message for this cold session is held in its inbox file until the next prompt.
-  on('session.receive', async ($, e, next) => {
-    const held = await read($, CONFIG)
-      .then(({ values }) => coldPeerIn($, e, values))
-      .catch((err: unknown) => {
-        logError($, `deck: the cold peer block in: ${err}`)
-        return undefined
-      })
-    return held ?? next(e)
+    return next(switched === undefined ? e : { ...e, context: [...(e.context ?? []), switched] })
   })
   on('session.end', async ($, e, next) => {
     void dropFacts($, e.sessionId).catch(err => logError($, `deck: the status line: ${err}`))
@@ -232,10 +212,9 @@ export const register: Register = on => {
     if (e.isInteractive) void startCatalog($).catch((err: unknown) => $.ui.log(`deck: the command catalog: ${err}`, { to: 'debug' }))
     return next(e)
   })
-  // A main-loop turn's end: the cache guard's turn, the catalog, the advisor, the toast and the status facts.
+  // A main-loop turn's end: the catalog, the advisor, the toast and the status facts.
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
-      noteTurnStart(e.durationMs)
       void publishCatalog($).catch((err: unknown) => $.ui.log(`deck: the command catalog: ${err}`, { to: 'debug' }))
       // After a prompt advisor Switch: /model and /effort, so Claude Code's own display follows the pin.
       void read($, CONFIG)

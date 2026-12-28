@@ -37,50 +37,6 @@ COST   1 Haiku call per session, about $0.0003.
 
 SEE    Pin model & effort
 
-## economy.coldGuardMinTokens
-WHAT   The smallest context, in tokens, that the cold peer-message guards check.
-
-WHY    A re-cache of a small context costs little.
-
-HOW    The default is 20000 tokens. The range is 0 to 1000000.
-       A context under the count passes with no check.
-       0 checks every cold peer message, incoming or outgoing.
-
-SEE    Cold peer msg out · Cold peer msg in
-
-## economy.coldPeerOut
-WHAT   Deck refuses a message from Claude to a peer session with a cold cache.
-
-WHY    The message wakes the peer for a full turn.
-       With a cold cache, that turn re-caches its whole context.
-
-HOW    The rule applies to messages from Claude to 1 session on this machine.
-       Deck skips a peer that is busy.
-       The refusal tells Claude to write to a file or issue, or to tell you.
-
-GAIN   No costly re-cache in another session.
-
-COST   The peer does not get the message.
-
-SEE    Guard from tokens · Cold peer msg in
-
-## economy.coldPeerIn
-WHAT   Deck holds a peer message to this session while its cache is cold.
-
-WHY    A peer message starts a full turn.
-       With a cold cache, that turn re-caches the whole context.
-
-HOW    Deck saves the message to a file and shows a toast.
-       The session's next prompt, from you or a machine, takes it to Claude.
-       If the message names its sender, deck replies that it is delivered
-       with that prompt. A message that deck cannot save goes through.
-
-GAIN   No re-cache until the session's next prompt.
-
-COST   Claude sees the message only with that prompt.
-
-SEE    Guard from tokens · Cold peer msg out
-
 ## economy.keepaliveFiveMin
 WHAT   Deck pings the session's 5 min prompt cache during a pause.
        1 row holds the switch, the profile and the 3 window values.

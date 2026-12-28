@@ -6,7 +6,7 @@ import type { EngineInterface, On } from 'claude-code'
 
 import { claudeDir, DEFAULT_CONFIG } from './config'
 import { logError } from './health-log'
-import { readSessions } from './peer-guard'
+import { readSessions } from './sessions'
 
 const CONFIG = atom({ plugin: 'deck', key: 'config' } as const, DEFAULT_CONFIG)
 

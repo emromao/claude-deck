@@ -1,6 +1,6 @@
 # Economy registry, replay-backed savings, and advice. No writes or network calls.
-# Version: 50
-# Last Changed: 2026-12-24 UTC
+# Version: 51
+# Last Changed: 2026-12-28 UTC
 import collections
 import datetime
 import importlib.util
@@ -108,9 +108,12 @@ def blank(n=0, note=""):
     return {"n": n, "tokens_saved": None, "usd_saved": None, "note": note}
 
 
+COLD_PEERS = {"tool:cold-peer-out": "coldPeerOut", "tool:cold-peer-in": "coldPeerIn"}
+
+
 def events_for(context, key, held=False):
     """The key's treated events, or with `held` its held-out ones."""
-    name = {"tool:cold-guard": "coldGuard", "tool:loop-handoff": "loopHandoff"}.get(key) or key.rsplit(".", 1)[-1]
+    name = {**COLD_PEERS, "tool:cold-guard": "coldGuard", "tool:loop-handoff": "loopHandoff"}.get(key) or key.rsplit(".", 1)[-1]
     return [e for e in context["events"] if e["feature"] == name and (e.get("holdout") is True) == held]
 
 
@@ -217,6 +220,10 @@ def upper_bound(context, key):
             if row.get("reason") in ("send", "cancel", "error"):
                 events.append({"time": ts, "session": row["session"], "feature": "coldGuard", "choice": row["reason"],
                                "tokens": row.get("tokens"), "ttl": row.get("ttl")})
+    elif key in COLD_PEERS:
+        for ts, row in contextmon_events(context, (key.split(":", 1)[1],)):
+            events.append({"time": ts, "session": row["session"], "feature": COLD_PEERS[key], "target": row.get("target"),
+                           "tokens": row.get("tokens"), "ttl": row.get("ttl")})
     choices = collections.Counter(e.get("choice") or "block" for e in events)
     usd, tokens, priced, legacy = 0.0, 0, 0, 0
     for event in events:
@@ -849,7 +856,7 @@ def advice(context, key, result):
 # Explicit keys: deriving this list from settings would hide missing-feature coverage.
 GROUPS = [
     ("upper-bound", haiku_cap, "economy.haikuCap"),
-    ("upper-bound", upper_bound, "economy.coldPeerOut economy.coldPeerIn hooks.cacheOffBlock"),
+    ("upper-bound", upper_bound, "hooks.cacheOffBlock"),
     ("measured", ttl_savings, "claude.cacheTtl claude.subagentCacheTtl"),
     ("estimated", keepalive, "economy.keepaliveFiveMin economy.keepaliveOneHour economy.keepaliveCompact"),
     ("cost-only", idle_fallback, "economy.idleCompactFallback"),
@@ -865,7 +872,7 @@ GROUPS = [
     ("cost-only", prompt_advisor, "economy.promptAdvisor"),
     ("state-only", start_banner, "hooks.startBanner"),
     ("state-only", state_only, """
-        economy.coldGuardMinTokens economy.cmdDiet economy.cmdDietHoldout economy.keepaliveBlackout
+        economy.cmdDiet economy.cmdDietHoldout economy.keepaliveBlackout
         claude.effort claude.effort.opus claude.effort.sonnet claude.effort.haiku claude.effort.fable claude.pinModelEffort
         claude.thinking claude.thinkingSummaries claude.env.ultrathink claude.env.noAgentSummaries
         claude.autoCompactWindow claude.env.idleCompactMin claude.promptSuggestion claude.autoMemory
@@ -877,9 +884,9 @@ GROUPS = [
     """),
 ]
 
-def cold_guard_state(context):
+def cold_guard_state(context, name="coldGuard"):
     config = load_json(context["config_dir"] / "contextmon/config.json")
-    return "On" if at_path(config, "coldGuard") is True else "Off"
+    return "On" if at_path(config, name) is True else "Off"
 
 
 def loop_handoff_state(context):
@@ -919,6 +926,8 @@ REGISTRY = {key: {"label": SETTINGS.get(key, {}).get("label", key), "keys": [key
             for method, compute, keys in GROUPS for key in keys.split()}
 for _key, _label, _method, _compute, _state in (
     ("tool:cold-guard", "Cold-send guard", "upper-bound", upper_bound, cold_guard_state),
+    ("tool:cold-peer-out", "Cold peer msg out", "upper-bound", upper_bound, lambda ctx: cold_guard_state(ctx, "coldPeerOut")),
+    ("tool:cold-peer-in", "Cold peer msg in", "upper-bound", upper_bound, lambda ctx: cold_guard_state(ctx, "coldPeerIn")),
     ("tool:loop-handoff", "Loop handoff", "estimated", loop_handoff, loop_handoff_state),
     ("tool:claude-audit", "Claude audit", "state-only", hygiene, None),
     ("tool:claude-scout", "Claude scout", "state-only", hygiene, None),

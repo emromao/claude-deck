@@ -1,5 +1,5 @@
 // The session's prompt cache state file, <claude dir>/claude-deck/cache/<session>.json, written from the
-// engine's own usage figures: the cold guards, the keepalive and the idle compaction read it (cache-guard.ts).
+// engine's own usage figures: the cache-off block, the keepalive and the idle compaction read it (cache-guard.ts).
 import type { EngineInterface, On, SessionMeasureInput } from 'claude-code'
 
 import { cacheFile } from './cache-guard'
@@ -29,7 +29,7 @@ export function cacheStateText(usage: Pick<SessionMeasureInput, 'context' | 'pro
   return JSON.stringify({ time, warm, expires_at: expiresAt, tokens: usage.context.tokens, ttl })
 }
 
-/** Writes this session's cache state; with no cache figure yet an existing file stays, for a resumed session's cold guard. */
+/** Writes this session's cache state; with no cache figure yet an existing file stays for a resumed session. */
 export async function writeCacheState($: EngineInterface): Promise<void> {
   const [usage, id, claude, now, model] = await Promise.all([$.session.usage(), $.session.id(), claudeDir($), $.clock.now(), $.session.model().catch(() => undefined)])
   const text = cacheStateText(usage, now, model)

@@ -27,7 +27,8 @@ const RETIRED = 'a feature that left deck'
 
 export const STATE_ROWS: readonly StateRow[] = [
   { base: 'config', folder: 'keepalive', owner: 'keepalive', days: 30, names: /\.jsonl$/, sweep: 'startup' },
-  { base: 'config', folder: 'inbox', owner: 'peer-guard', days: 30, names: /\.jsonl$/, sweep: 'startup' },
+  // Keep sweeping messages held by deck before the peer guards moved to contextmon.
+  { base: 'config', folder: 'inbox', owner: RETIRED, days: 30, names: /\.jsonl$/, sweep: 'startup' },
   { base: 'config', folder: 'cache', owner: 'cache-state', days: 7, names: /\.json$/, sweep: 'startup' },
   // blocks.jsonl is the log the economy report reads.
   { base: 'config', folder: 'finish-line', owner: 'finish-line', days: 30, names: /^(?!blocks\.jsonl$)/, sweep: 'startup' },

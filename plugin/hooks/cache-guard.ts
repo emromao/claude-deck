@@ -13,9 +13,6 @@ export type DeckCacheState = { time: number; warm: boolean; expiresAt?: number; 
 const CACHE_OFF_BASE = 'DISABLE_PROMPT_CACHING'
 const CACHE_OFF_FAMILIES: readonly string[] = ['OPUS', 'SONNET', 'HAIKU', 'FABLE', 'MYTHOS']
 
-// When the session's last main-loop turn started (ms), noted at its turn.complete.
-let turnStart: number | undefined
-
 /** The session's cache state file under Claude's config dir (claudeDir). */
 export function cacheFile(claude: string, session: string): string {
   return `${claude}/claude-deck/cache/${fileId(session)}.json`
@@ -42,33 +39,9 @@ export function parseCacheState(text: string | undefined): DeckCacheState | unde
   }
 }
 
-/**
- * The TTL and tokens to ask about, or none: no state; a state older than the start of the last
- * main-loop turn (deck has not written one for its response); a warm cache not yet expired; a
- * context under `minTokens`. A resumed session has no turn here, so its first state counts.
- */
-export function coldFacts(
-  state: DeckCacheState | undefined,
-  nowSec: number,
-  turnStartMs: number | undefined,
-  contextTokens: number | undefined,
-  minTokens: number,
-): { ttl: string; tokens: number } | undefined {
-  if (state === undefined) return undefined
-  if (turnStartMs !== undefined && state.time < Math.floor(turnStartMs / 1000)) return undefined
-  if (state.warm && (state.expiresAt === undefined || state.expiresAt > nowSec)) return undefined
-  const tokens = contextTokens ?? state.tokens ?? 0
-  return tokens < minTokens ? undefined : { ttl: state.ttl ?? '?', tokens }
-}
-
 /** Whether the prompt is the user's own Enter while idle: no command, no meta prompt, none into a turn. */
 export function askable(e: Pick<PromptSubmitInput, 'command' | 'isMeta' | 'turnId' | 'origin'>): boolean {
   return e.origin.kind === 'composer' && e.command === undefined && !e.isMeta && e.turnId === undefined
-}
-
-/** Notes the start of the main-loop turn that just ended, `durationMs` long. */
-export function noteTurnStart(durationMs: number): void {
-  turnStart = Date.now() - durationMs
 }
 
 /** The env values that mean on: `1`, `true`, `yes`, `on`, case-insensitive, trimmed. */
@@ -129,10 +102,4 @@ export async function ownCacheFacts($: EngineInterface): Promise<{ state: DeckCa
   const file = cacheFile(claude, id)
   const [text, usage] = await Promise.all([$.fs.exists(file).then(found => (found ? $.fs.read(file) : undefined)), $.session.usage()])
   return { state: parseCacheState(text), tokens: usage.context.tokens }
-}
-
-/** This session's coldFacts: its own state file, the last turn's start and the live context tokens. */
-export async function ownColdFacts($: EngineInterface, values: DeckConfigValues): Promise<{ ttl: string; tokens: number } | undefined> {
-  const { state, tokens } = await ownCacheFacts($)
-  return coldFacts(state, Date.now() / 1000, turnStart, tokens, Number(values['economy.coldGuardMinTokens']))
 }

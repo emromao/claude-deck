@@ -81,23 +81,21 @@ export type DeckConfigState = { values: DeckConfigValues; warning: string }
 export type DeckEconomyLog = {
   time: string
   agent: string
-  feature: 'coldGuard' | 'cacheOffBlock' | 'coldPeerOut' | 'coldPeerIn' | 'cmdDiet' | 'rmRf' | 'pushForce' | 'resetHard' | 'clean' | 'findRoot' | 'pkillF' | 'pinModelEffort' | 'blockFast' | 'blockOpusplan' | 'confirmModelSwitch' | 'spendSoft' | 'spendHard' | 'promptAdvisor' | 'haikuCap'
+  feature: 'coldGuard' | 'cacheOffBlock' | 'cmdDiet' | 'rmRf' | 'pushForce' | 'resetHard' | 'clean' | 'findRoot' | 'pkillF' | 'pinModelEffort' | 'blockFast' | 'blockOpusplan' | 'confirmModelSwitch' | 'spendSoft' | 'spendHard' | 'promptAdvisor' | 'haikuCap'
   tool: string
   before_chars: number
   after_chars: number
-  /** The cold guards' answer; the spend guard's: the person's continue or stop, or no answer before the cache expiry (auto-); the prompt advisor's: switch, keep, cancel, pass (no big mismatch) or error. */
+  /** The legacy cold-send guard's answer; the spend guard's: the person's continue or stop, or no answer before the cache expiry (auto-); the prompt advisor's: switch, keep, cancel, pass (no big mismatch) or error. */
   choice?: 'send' | 'cancel' | 'error' | 'block' | 'continue' | 'stop' | 'auto-continue' | 'auto-stop' | 'switch' | 'keep' | 'pass'
   /** The prompt advisor: its Haiku check's input and output tokens. */
   in_tokens?: number
   out_tokens?: number
   /** The spend guard: the turn's spend in USD at the question. */
   usd?: number
-  /** The context tokens the guard judged (the cold blocks and the cache-off block); the economy report prices it, absent on old lines. */
+  /** The context tokens the guard judged (the cache-off block); the economy report prices it, absent on old lines. */
   tokens?: number
   /** The TTL the guard called the cache cold over; `?` when none is readable. */
   ttl?: string
-  /** The peer session the cold peer out block refused. */
-  target?: string
   /** The feature drew the event into its holdout sample and skipped its action on purpose. */
   holdout?: true
   /** The command diet: the Bash call's tool_use_id, so the report finds the call's own result in either arm. */
