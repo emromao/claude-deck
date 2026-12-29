@@ -71,7 +71,8 @@ SEE    Effort · Pin model & effort
 
 ## claude.pinModelEffort
 WHAT   On, each session keeps its own model and effort. It starts on the
-       Model and Effort rows. Only your /model, /effort or /fast in that
+       Model and Effort rows, or on the --model and --effort it was
+       started with. Only your /model, /effort or /fast in that
        session, or deck's own, changes them, and in that session only.
 
 WHY    Sessions share ~/.claude/settings.json. A /effort in one session

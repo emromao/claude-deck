@@ -286,6 +286,17 @@ export function updateRules($: EngineInterface, change: (rules: DeckAgentRules) 
   return saveSettingChange($, 'agents.rules', current => change(typeof current === 'object' && current !== null && !Array.isArray(current) ? (current as DeckAgentRules) : {}))
 }
 
+/**
+ * The level the program that started this session set for all its subagents, in the environment; it wins
+ * over the tab's rules, the agent file and the call. Undefined when unset or no value the tab takes.
+ */
+export async function launchLevel($: EngineInterface, field: 'model' | 'effort'): Promise<string | undefined> {
+  // Two calls: the engine loads no module whose $.env.get takes a computed name.
+  const value = field === 'model' ? await $.env.get('CLAUDE_DECK_AGENT_MODEL') : await $.env.get('CLAUDE_DECK_AGENT_EFFORT')
+  if (!value) return undefined
+  return field === 'model' || EFFORT_CHOICES.includes(value) ? value : undefined
+}
+
 /** The two hooks: the model at each spawn but a fork's, the effort at each `Agent` call but a fork's; every spawn's levels noted for the pin. */
 export function registerAgents(on: On): void {
   on('agent.spawn', async ($, e, next) => {
@@ -298,7 +309,7 @@ export function registerAgents(on: On): void {
         logError($, `deck: the agent rules: ${err}`),
       )
     }
-    const value = decide(e.model, files.get(type)?.model, pick(rules, type, 'model'))
+    const value = (await launchLevel($, 'model')) ?? decide(e.model, files.get(type)?.model, pick(rules, type, 'model'))
     // The settings file is read only for a family key: an alias or an id needs no picker.
     const picker = value !== undefined && isFamilyKey(value) ? await readPicker($) : []
     const { model, gap } = spawnModel(value, picker)
@@ -320,7 +331,7 @@ export function registerAgents(on: On): void {
     const gap = authorizationGap(type, e.prompt)
     if (gap !== undefined) return { deny: gap }
     const rules = (await read($, CONFIG)).values['agents.rules'] as DeckAgentRules
-    const effort = decide(e.effort, files.get(type)?.effort, pick(rules, type, 'effort'))
+    const effort = (await launchLevel($, 'effort')) ?? decide(e.effort, files.get(type)?.effort, pick(rules, type, 'effort'))
     // The effort is one of EFFORT_CHOICES (config.ts drops any other), the Agent tool's own values.
     return next(effort === undefined ? e : { ...e, effort: effort as NonNullable<typeof e.effort> })
   })

@@ -163,6 +163,7 @@ HOW    The spend counts from your last prompt: main and its subagents.
        No answer before the waiting agent's cache expires: the turn goes
        on, 1 log line says so, and the bar rises. Stop ends the turn.
        Interactive sessions only. 0 turns this bar off.
+       A change applies at once, in open sessions too.
 
 COST   The waiting call holds until you answer or the wait ends.
 

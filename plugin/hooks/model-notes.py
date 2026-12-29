@@ -5,7 +5,7 @@ The model id is `to_model` (PostModelSwitch), else `model` (SessionStart; absent
 or a recovery), else the last assistant `message.model` in the transcript, else the settings
 `model` key when it starts with `claude-`; a `[...]` suffix such as `[1m]` is stripped, and a gateway
 id `<route>/<id>@<account>` gives its `<id>`. The
-notes are <plugin>/model-notes/<id>.md; a family id with no version (`claude-haiku`, as a
+notes are <plugin>/model-notes/<id>.md; a family id with no version (`claude-haiku` or `gpt-astra`, as a
 gateway or env var can name it) takes the newest file of that family. A model with no file gets a warning for the operator
 (systemMessage) and one line for Claude, so a new id never goes unnoticed. A second SessionStart
 of the same session and source within a minute adds nothing (start_context.first_start).
@@ -13,8 +13,8 @@ of the same session and source within a minute adds nothing (start_context.first
 Never fails the hook: no id or any error exits 0 with no stdout. Runs only while the deck
 panel's hooks switch is On (when-on.sh). Standard library only.
 """
-# Version: 7
-# Last Changed: 2026-12-17 UTC
+# Version: 8
+# Last Changed: 2026-12-29 UTC
 
 import importlib.util
 import json
@@ -113,10 +113,13 @@ def from_settings():
 def notes_path(model):
     """The notes file of `model`: the exact file, else for a bare family id the newest version's file."""
     path = NOTES / f"{model}.md"
-    if path.is_file() or not re.fullmatch(r"claude-[a-z]+", model):
+    family = re.fullmatch(r"(claude|gpt)-([a-z]+)", model)
+    if path.is_file() or not family:
         return path
+    # The version sits after a Claude family and before a GPT family.
+    pattern = f"{model}-*.md" if family[1] == "claude" else f"gpt-*-{family[2]}.md"
     # Numbers compare as numbers, so 5-10 sorts after 5-9.
-    newest = max(NOTES.glob(f"{model}-*.md"), default=None,
+    newest = max(NOTES.glob(pattern), default=None,
                  key=lambda p: [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", p.stem)])
     return newest or path
 

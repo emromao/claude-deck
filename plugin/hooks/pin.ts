@@ -164,12 +164,13 @@ function levelOf(value: unknown): string | undefined {
 
 /** deck's rows as stored by deck (claude-stored.json), never settings.json: a value another session leaked there has no effect. */
 async function deckLevels($: EngineInterface): Promise<DeckLevels> {
-  const [held, stored, cliModel] = await Promise.all([readHeld($).catch(() => undefined), readStored($), $.env.get('CLAUDE_DECK_CLI_MODEL')])
+  const [held, stored, cliModel, cliEffort] = await Promise.all([readHeld($).catch(() => undefined), readStored($), $.env.get('CLAUDE_DECK_CLI_MODEL'), $.env.get('CLAUDE_DECK_CLI_EFFORT')])
   const model = cliModel === '1' ? undefined : held?.model
   return {
     model: typeof model === 'string' && model !== '' && model !== 'default' ? model : undefined,
-    effort: levelOf(stored['claude.effort']?.value),
-    family: Object.fromEntries(Object.keys(MODEL_IDS).map(name => [name, levelOf(stored[`claude.effort.${name}`]?.value)])),
+    // Started with --effort: the engine sends that level, so no Effort row applies.
+    effort: cliEffort === '1' ? undefined : levelOf(stored['claude.effort']?.value),
+    family: cliEffort === '1' ? {} : Object.fromEntries(Object.keys(MODEL_IDS).map(name => [name, levelOf(stored[`claude.effort.${name}`]?.value)])),
   }
 }
 

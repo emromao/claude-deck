@@ -125,15 +125,17 @@ function launch() {
 
 # Claude Code root options (2.1.337/341): a required argument consumes the
 # next token even if it starts with '-'; optional and extra variadic values do not consume options.
-function has_cli_model() {
-  local opt
+# True when the arguments "${@:2}" set the option $1 (--model or --effort) to a value.
+function has_cli_option() {
+  local opt want=$1
+  shift
   while (($#)); do
     opt=$1
     [[ $opt =~ ^-[cp]+n$ ]] && opt=-n # a cluster ending in the required --name
     case $opt in
       --) break ;;
-      --model=?*) return 0 ;;
-      --model) [[ -n ${2:-} ]] && return 0 ;;
+      "$want"=?*) return 0 ;;
+      "$want") [[ -n ${2:-} ]] && return 0 ;;
       --add-dir|--advisor|--agent|--agent-color|--agent-id|--agent-name|--agent-type|--agents|\
       --allowed-tools|--allowedTools|--append-subagent-system-prompt|\
       --append-subagent-system-prompt-file|--append-system-prompt|--append-system-prompt-file|\
@@ -143,7 +145,7 @@ function has_cli_model() {
       --fast-mode|--file|--forward-home-settings|--inherit-permission-mode|--initialize-fields|\
       --input-format|--instruction-dirs|--json-schema|--launch-model-request|--lead-verify-key|\
       --managed-settings|--max-budget-usd|--max-thinking-tokens|--max-turns|--mcp-config|\
-      --messaging-socket-path|--metadata|--name|--on-branch|--output-format|--parent-session-id|\
+      --messaging-socket-path|--metadata|--model|--name|--on-branch|--output-format|--parent-session-id|\
       --permission-mode|--permission-prompt-tool|--permission-prompts|--plan-mode-instructions|\
       --plugin-dir|--plugin-dir-no-mcp|--plugin-url|--pool|--prefill|--prefill-b64|--proactivity|\
       --project-config-root|--ref|--remote-control-session-name-prefix|--resume-drops-turn|\
@@ -161,7 +163,7 @@ function has_cli_model() {
 function main() {
   local real arg held dir file config hold=0 off='' frame='' keys='' drop=''
   # Set below for the claude this launch starts: an inherited value would tell deck about another one.
-  unset CLAUDE_DECK_CLI_MODEL CLAUDE_DECK_FRAMEHOLD CLAUDE_DECK_KEYFLAG CLAUDE_DECK_CTRLC CLAUDE_DECK_HOLD CLAUDE_DECK_KEYS
+  unset CLAUDE_DECK_CLI_MODEL CLAUDE_DECK_CLI_EFFORT CLAUDE_DECK_FRAMEHOLD CLAUDE_DECK_KEYFLAG CLAUDE_DECK_CTRLC CLAUDE_DECK_HOLD CLAUDE_DECK_KEYS
   KEY_FILTER=''
   PYTHON=''
   SESSION_FILE=''
@@ -172,7 +174,8 @@ function main() {
   if [[ -n ${1:-} && $1 != *[[:space:]]* && $SUBCOMMANDS == *[[:space:]]"$1"[[:space:]]* ]]; then
     exec "$real" "$@"
   fi
-  has_cli_model "$@" && export CLAUDE_DECK_CLI_MODEL=1
+  has_cli_option --model "$@" && export CLAUDE_DECK_CLI_MODEL=1
+  has_cli_option --effort "$@" && export CLAUDE_DECK_CLI_EFFORT=1
   # The Launch wrapper switch Off: the real claude plain. A config that cannot
   # be read (no jq, bad JSON, no HOME) means On.
   config=${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/claude-deck/config.json

@@ -1,6 +1,6 @@
 {
   "name": "deck",
-  "version": "0.192.0",
+  "version": "0.193.0",
   "description": "Colors, Claude Code settings and sub-agent defaults in one settings panel",
   "engines": { "claude-code": ">=2.1.352" },
   "types": "./types/index.d.ts",

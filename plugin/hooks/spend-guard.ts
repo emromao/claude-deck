@@ -7,7 +7,7 @@ import { atom, read } from 'claude-code'
 import type { EngineInterface, On, PromptSubmitInput, ToolCallInput } from 'claude-code'
 
 import { ownCacheFacts } from './cache-guard'
-import { DEFAULT_CONFIG } from './config'
+import { DEFAULT_CONFIG, watchConfig } from './config'
 import { logAction } from './economy'
 import { logError } from './health-log'
 import { setAgent } from './run'
@@ -71,6 +71,19 @@ export function noteStep($: EngineInterface, agentId: string | undefined): void 
   void $.clock.now().then(t => setAgent(lastStep, agentId ?? 'main', t), () => undefined)
 }
 
+/** Turn `t` on the bar rows as they are now: a changed row (0: off) replaces its bar, an unchanged one keeps its raised bar. */
+function followRows(t: Turn, values: Readonly<Record<string, unknown>>): void {
+  const soft = bar(values['economy.spendSoft'])
+  const hard = bar(values['economy.spendHard'])
+  if (soft !== t.softStep) t.soft = t.softStep = soft
+  if (hard !== t.hardStep) t.hard = t.hardStep = hard
+}
+
+/** Whether `spend` is at or past bar `at`; never for a bar that is off (0). */
+function past(at: number, spend: number): boolean {
+  return at > 0 && spend >= at
+}
+
 /**
  * Whether prompt `e` starts a new spend turn: a person typed it, here or through Remote Control, and no agent did
  * through `hc send`. With no turn `running` in this session any prompt does, so an unattended session has a guard.
@@ -123,18 +136,19 @@ async function source($: EngineInterface, agentId: string | undefined): Promise<
 async function ask($: EngineInterface, e: ToolCallInput, t: Turn, spend: number, hard: boolean): Promise<void> {
   const [ttl, who, now] = await Promise.all([ttlOf($, e.agentId), source($, e.agentId), $.clock.now()])
   waitEnd = deadline(lastStep.get(e.agentId ?? 'main'), now, ttl)
+  const at = hard ? t.hard : t.soft
   // No answer: the wait ran out (the dialog hook below), the dialog was dismissed, or free text under Other.
   const answer = await $.ui.ask(`Turn spend $${spend.toFixed(2)} since your last prompt, subagents included${who}: continue?`, { options: ['Continue', 'Stop'], header: SPEND_HEADER }).then(
     a => (a === 'Continue' ? 'continue' : a === 'Stop' ? 'stop' : undefined),
     () => undefined,
   )
-  const outcome: Outcome = answer ?? (hard ? 'auto-stop' : 'auto-continue')
-  const at = hard ? t.hard : t.soft
+  // The rows can change while the question is open (followRows): a hard bar turned off or raised no longer stops the turn.
+  const outcome: Outcome = answer ?? (hard && past(t.hard, spend) ? 'auto-stop' : 'auto-continue')
   if (outcome === 'stop' || outcome === 'auto-stop') t.stopped = stopText(at)
   else {
-    if (hard) t.hard = stepPast(t.hard, t.hardStep, spend)
+    if (hard && t.hard > 0) t.hard = stepPast(t.hard, t.hardStep, spend)
     if (t.soft > 0) t.soft = stepPast(t.soft, t.softStep, spend)
-    if (outcome === 'auto-continue') $.ui.log(`deck spend guard: no answer before the cache expiry; turn spend $${spend.toFixed(2)}, continued; next ask at $${money(t.soft)}.`)
+    if (outcome === 'auto-continue') $.ui.log(`deck spend guard: no answer before the cache expiry; turn spend $${spend.toFixed(2)}, continued${t.soft > 0 ? `; next ask at $${money(t.soft)}` : ''}.`)
   }
   void logAction($, { agent: e.agentId ?? 'main', feature: hard ? 'spendHard' : 'spendSoft', tool: e.tool, before_chars: 0, after_chars: 0, choice: outcome, usd: Math.round(spend * 100) / 100 })
 }
@@ -148,8 +162,8 @@ async function check($: EngineInterface, e: ToolCallInput, t: Turn): Promise<str
     const usd = (await $.session.usage()).cost?.usd
     if (usd === undefined || turn !== t) return undefined
     const spend = usd - t.base
-    const hard = t.hard > 0 && spend >= t.hard
-    if (!hard && !(t.soft > 0 && spend >= t.soft)) return undefined
+    const hard = past(t.hard, spend)
+    if (!hard && !past(t.soft, spend)) return undefined
     if (asking === undefined) {
       asking = ask($, e, t, spend, hard).finally(() => (asking = undefined))
       await asking
@@ -168,6 +182,10 @@ async function check($: EngineInterface, e: ToolCallInput, t: Turn): Promise<str
 
 /** Registers the guard: the interactive mark, the tool calls it checks and the timer on its own dialog. */
 export function registerSpendGuard(on: On): void {
+  // Each config load or save, also one while a question is open.
+  watchConfig('spend-guard', values => {
+    if (turn !== undefined) followRows(turn, values)
+  })
   // A /clear or a resume starts again with the same flag.
   for (const isInteractive of [true, false]) {
     on('session.start', { isInteractive }, async (_$, e, next) => {
